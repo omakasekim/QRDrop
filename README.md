@@ -4,7 +4,7 @@
 
 ![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20iOS-blue)
 ![Swift](https://img.shields.io/badge/Swift-6.0%2B%20%2F%20SwiftUI-orange)
-![Version](https://img.shields.io/badge/Version-0.2.0-informational)
+![Version](https://img.shields.io/badge/Version-0.3.0-informational)
 ![License](https://img.shields.io/badge/License-MIT-green)
 
 ---
@@ -29,6 +29,11 @@
    - 비행기 모드나 에어갭(Air-gapped) 보안 환경에서도 100% 작동하며, 선택적 `HKDF-SHA256` + `AES-GCM-256` 암호화 봉투(`QRE1`)를 통해 광학 스니핑을 방지합니다.
 
 ---
+
+## v0.3.0 보안 수정
+
+- **압축 폭탄 방어**: `DataCompressor.decompressBounded`가 이전에는 전체 zlib 스트림을 메모리에 먼저 풀고 나서 크기를 검사했습니다. 이제 `Compression` 프레임워크 스트리밍으로 해제하며, 출력이 선언된 원본 크기를 넘는 순간 중단합니다. 1 MiB로 선언되었지만 256 MiB로 풀리는 페이로드를 해제할 때 늘어나는 메모리 최대치가 수백 MiB에서 64 MiB 미만으로 줄었습니다(회귀 테스트 `DecompressionBombTests`).
+- **CI**: macOS에서 Swift 패키지를 빌드하고 `swift test`를 실행합니다.
 
 ## v0.2.0 주요 업그레이드 및 CLI 사용법
 

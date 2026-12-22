@@ -2,6 +2,17 @@
 
 All notable changes to `QRDrop` are documented in this file.
 
+## [0.3.0] - 2026-12-22
+
+### Security
+- `DataCompressor.decompressBounded` inflated the whole zlib stream with `NSData.decompressed` before checking its size, so a small hostile transfer declaring a 1 MiB file could force the receiver to allocate hundreds of MiB (768 MiB measured for a 768 MiB zero bomb). It now streams through `compression_stream` and stops as soon as the output exceeds the declared size; peak memory growth for the same case stays under 64 MiB. Valid payloads and the QRF1 uncompressed fallback behave as before.
+
+### Changed
+- CI now builds the Swift package and runs `swift test` on macOS.
+
+### Tests
+- Added `DecompressionBombTests` (bomb rejection with a peak-RSS bound, round trip, size mismatch, truncated stream, QRF1 pass-through); 15 tests total.
+
 ## [0.2.0] - 2026-11-20
 
 ### Added

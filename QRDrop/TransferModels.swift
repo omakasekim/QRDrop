@@ -1,9 +1,10 @@
 import Foundation
 import CryptoKit
+import Compression
 
 /// Version metadata for QRDrop library, app, and CLI.
 public nonisolated enum QRDropVersion {
-    public static let current = "0.2.0"
+    public static let current = "0.3.0"
 }
 
 /// IEEE 802.3 CRC-32 checksum calculator for per-frame QR packet integrity verification.
@@ -332,17 +333,70 @@ public nonisolated enum DataCompressor {
         if expectedSize == 0 {
             return data.isEmpty ? Data() : nil
         }
-        if let decompressed = try? (data as NSData).decompressed(using: .zlib) as Data {
-            guard decompressed.count == expectedSize, decompressed.count <= maxOutputSize else {
-                return nil
-            }
-            return decompressed
+        switch inflateRawDeflate(data, outputLimit: expectedSize) {
+        case .success(let decompressed):
+            return decompressed.count == expectedSize ? decompressed : nil
+        case .exceedsLimit:
+            // Stop as soon as output passes the declared size instead of inflating a
+            // decompression bomb into memory first.
+            return nil
+        case .invalidStream:
+            break
         }
         // QRF1 하위 호환: 압축 이득이 없어 원본이 그대로 전송된 경우 expectedSize와 일치하면 허용
         if data.count == expectedSize {
             return data
         }
         return nil
+    }
+
+    private enum InflateOutcome {
+        case success(Data)
+        case exceedsLimit
+        case invalidStream
+    }
+
+    /// Streams raw DEFLATE (the format `NSData.compressed(using: .zlib)` writes) and stops once
+    /// the output would exceed `outputLimit` bytes, so memory stays bounded by the limit.
+    private static func inflateRawDeflate(_ data: Data, outputLimit: Int) -> InflateOutcome {
+        let streamPtr = UnsafeMutablePointer<compression_stream>.allocate(capacity: 1)
+        defer { streamPtr.deallocate() }
+        guard compression_stream_init(streamPtr, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else {
+            return .invalidStream
+        }
+        defer { compression_stream_destroy(streamPtr) }
+
+        let bufferSize = 64 * 1024
+        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
+        defer { buffer.deallocate() }
+        var output = Data()
+        output.reserveCapacity(min(outputLimit, 16 * 1024 * 1024))
+
+        return data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> InflateOutcome in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return .invalidStream }
+            streamPtr.pointee.src_ptr = base
+            streamPtr.pointee.src_size = raw.count
+            while true {
+                let inputBefore = streamPtr.pointee.src_size
+                streamPtr.pointee.dst_ptr = buffer
+                streamPtr.pointee.dst_size = bufferSize
+                let status = compression_stream_process(streamPtr, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
+                let produced = bufferSize - streamPtr.pointee.dst_size
+                if produced > 0 {
+                    guard output.count + produced <= outputLimit else { return .exceedsLimit }
+                    output.append(buffer, count: produced)
+                }
+                switch status {
+                case COMPRESSION_STATUS_END:
+                    return .success(output)
+                case COMPRESSION_STATUS_OK:
+                    // No progress (for example, all input consumed by a truncated stream).
+                    if produced == 0 && streamPtr.pointee.src_size == inputBefore { return .invalidStream }
+                default:
+                    return .invalidStream
+                }
+            }
+        }
     }
 
     /// SHA-256 체크섬 계산 (앞 8자리 hex 반환)

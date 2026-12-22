@@ -4,7 +4,7 @@ import XCTest
 final class QRDropTests: XCTestCase {
 
     func testVersionConstant() {
-        XCTAssertEqual(QRDropVersion.current, "0.2.0")
+        XCTAssertEqual(QRDropVersion.current, "0.3.0")
     }
 
     func testCRC32StandardVectors() {

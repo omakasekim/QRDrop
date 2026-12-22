@@ -41,6 +41,25 @@ jobs:
           echo "Repository hygiene check completed successfully."
 
   # ===========================================================================
+  # Swift Package Build & Tests (macOS)
+  # ===========================================================================
+  swift-workflow:
+    name: Swift Build & Tests (macOS)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Toolchain
+        run: swift --version
+
+      - name: Build
+        run: swift build
+
+      - name: Test
+        run: swift test
+
+  # ===========================================================================
   # 2. Rust Quality & Security Workflow
   # ===========================================================================
   rust-workflow:
