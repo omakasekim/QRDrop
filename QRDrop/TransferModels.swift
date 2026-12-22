@@ -4,7 +4,7 @@ import Compression
 
 /// Version metadata for QRDrop library, app, and CLI.
 public nonisolated enum QRDropVersion {
-    public static let current = "0.3.0"
+    public static let current = "0.4.0"
 }
 
 /// IEEE 802.3 CRC-32 checksum calculator for per-frame QR packet integrity verification.

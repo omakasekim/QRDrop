@@ -453,7 +453,7 @@ public nonisolated enum QRPayloadKind: Sendable, Equatable {
         case .qrf1Packet: return "qrf1"
         case .qrf2Packet: return "qrf2"
         case .fountainDroplet: return "qrff"
-        case .encryptedEnvelope: return "qre1"
+        case .encryptedEnvelope(let envelope): return envelope.kdf == .legacyHKDF ? "qre1" : "qre2"
         case .wifi: return "wifi"
         case .vcard: return "vcard"
         case .uri: return "uri"
@@ -477,7 +477,8 @@ public nonisolated enum QRPayloadInspector {
            let droplet = FountainDroplet.deserialize(from: raw) {
             return .fountainDroplet(droplet)
         }
-        if raw.hasPrefix(EncryptedPayloadEnvelope.magicHeader + "|"),
+        if raw.hasPrefix(EncryptedPayloadEnvelope.magicHeader + "|")
+            || raw.hasPrefix(EncryptedPayloadEnvelope.legacyMagicHeader + "|"),
            let envelope = try? EncryptedPayloadEnvelope.deserialize(from: raw) {
             return .encryptedEnvelope(envelope)
         }

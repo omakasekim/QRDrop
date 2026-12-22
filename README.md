@@ -4,7 +4,7 @@
 
 ![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20iOS-blue)
 ![Swift](https://img.shields.io/badge/Swift-6.0%2B%20%2F%20SwiftUI-orange)
-![Version](https://img.shields.io/badge/Version-0.3.0-informational)
+![Version](https://img.shields.io/badge/Version-0.4.0-informational)
 ![License](https://img.shields.io/badge/License-MIT-green)
 
 ---
@@ -26,9 +26,16 @@
 
 4. **완전 오프라인 및 에어갭 보안**:
    - Wi-Fi 연결 없음, 블루투스 페어링 없음, 셀룰러 데이터 0% 사용.
-   - 비행기 모드나 에어갭(Air-gapped) 보안 환경에서도 100% 작동하며, 선택적 `HKDF-SHA256` + `AES-GCM-256` 암호화 봉투(`QRE1`)를 통해 광학 스니핑을 방지합니다.
+   - 비행기 모드나 에어갭(Air-gapped) 보안 환경에서도 100% 작동하며, 선택적 `PBKDF2-HMAC-SHA256` + `AES-GCM-256` 암호화 봉투(`QRE2`)를 통해 광학 스니핑을 방지합니다.
 
 ---
+
+## v0.4.0 패스프레이즈 KDF 강화 (형식 변경)
+
+- **느린 패스프레이즈 KDF**: v0.3.0까지 암호화 봉투(`QRE1`)는 패스프레이즈에 `HKDF-SHA256`만 적용해, 약한 패스프레이즈를 빠르게 무차별 대입할 수 있었습니다. 새 전송은 항상 `QRE2` 봉투를 쓰며, CommonCrypto `CCKeyDerivationPBKDF`의 `PBKDF2-HMAC-SHA256`(기본 1,000,000회 반복, 전송마다 16바이트 랜덤 솔트)으로 키를 늘린 뒤 컨텍스트 분리를 위해 `HKDF-SHA256`을 한 번 더 적용합니다. Apple M4에서 키 유도 1회에 약 156-176 ms가 걸립니다. 서드파티 암호 라이브러리는 쓰지 않습니다(Apple 프레임워크에는 scrypt나 Argon2id가 없습니다).
+- **헤더 형식**: 문자열 `QRE2|p1|<반복 횟수>|<솔트>|<논스>|<태그>|<암호문>`, 바이너리 `[4B "QRE2"][1B KDF ID 0x01][4B 반복 횟수, 빅엔디언][16B 솔트][12B 논스][16B 태그][암호문]`. KDF ID, 반복 횟수, 솔트, 논스는 모두 AES-GCM AAD에 묶여 있어 헤더를 조작하면 인증에 실패합니다.
+- **매개변수 상한**: 수신 측은 반복 횟수가 100,000-4,000,000 범위일 때만 받아들이고, 범위를 벗어나면 키 유도를 하기 전에 `kdfParametersOutOfBounds`로 거부합니다. 모르는 KDF ID는 `unsupportedKDF`로 거부합니다.
+- **하위 호환**: v0.2-v0.3이 만든 `QRE1` 봉투와 암호화 전송(`QRF2`/`QRFF`)은 계속 복호화됩니다. 새 전송은 `QRE1`을 만들지 않습니다. v0.3.0 이하 수신기는 `QRE2` 전송을 열 수 없으므로 송수신 양쪽을 0.4.0으로 업데이트하세요.
 
 ## v0.3.0 보안 수정
 
@@ -55,11 +62,11 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
   | .build/debug/qrdrop decode --passphrase "k1" --json
 ```
 
-### 2. AES-GCM-256 + HKDF-SHA256 암호화 페이로드 봉투 (`QRE1`)
-- 패스프레이즈와 16바이트 랜덤 솔트, 도메인 분리 컨텍스트(`QRDrop-v0.2-AES256GCM`)를 기반으로 `HKDF<SHA256>` 대칭키를 유도하고, 헤더 및 컨텍스트를 AAD(Associated Authenticated Data)로 바인딩하여 `AES.GCM`으로 암호화합니다.
+### 2. AES-GCM-256 암호화 페이로드 봉투 (`QRE2`, 기존 `QRE1` 복호화 지원)
+- v0.4.0부터 패스프레이즈와 16바이트 랜덤 솔트로 `PBKDF2-HMAC-SHA256`(기본 1,000,000회) 키를 유도하고, 도메인 분리 컨텍스트(`QRDrop-v0.4-PBKDF2-AES256GCM`)로 `HKDF<SHA256>`을 적용한 뒤, 헤더(KDF 매개변수 포함)와 컨텍스트를 AAD(Associated Authenticated Data)로 바인딩하여 `AES.GCM`으로 암호화합니다. v0.2-v0.3의 `QRE1`(HKDF 전용) 봉투는 복호화만 지원합니다.
 
 ```bash
-# 단독 QRE1 암호화 봉투 생성 (--json 출력 지원)
+# 단독 QRE2 암호화 봉투 생성 (--json 출력 지원)
 .build/debug/qrdrop encrypt --text "Classified optical memo" --passphrase "vault-key" --context "ops" --json
 ```
 
@@ -114,5 +121,5 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
 
 - **UI Framework**: SwiftUI (Universal macOS & iOS, ViewThatFits 반응형 레이아웃)
 - **Vision & Camera**: AVFoundation (`AVCaptureSession`, `AVCaptureMetadataOutput`), Vision Framework
-- **Integrity, Erasure Coding & Cryptography**: Apple CryptoKit (`SHA-256`, `HKDF<SHA256>`, `AES.GCM`), IEEE 802.3 `CRC32`, GF(2) Luby Transform Fountain Code, Compression Framework (`zlib`)
+- **Integrity, Erasure Coding & Cryptography**: Apple CryptoKit (`SHA-256`, `HKDF<SHA256>`, `AES.GCM`), CommonCrypto (`PBKDF2-HMAC-SHA256`), IEEE 802.3 `CRC32`, GF(2) Luby Transform Fountain Code, Compression Framework (`zlib`)
 - **Architecture**: Strict Concurrency (Swift 6 Ready), SwiftPM (`QRDropCore` + `qrdrop` CLI + `QRDropTests`), Zero-Warning Build

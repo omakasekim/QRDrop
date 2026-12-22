@@ -47,7 +47,7 @@ enum QRDropCLI {
           qrdrop encode --text <str> | --input <file> [--name <filename>] [--chunk-size <bytes>] [--v1 | --v2 | --fountain] [--droplets <n>] [--passphrase <secret>] [--json]
           qrdrop decode [--input <frames-file>] [--output <file>] [--passphrase <secret>] [--json]
           qrdrop encrypt --text <str> --passphrase <secret> [--context <ctx>] [--json]
-          qrdrop decrypt --envelope <qre1> --passphrase <secret> [--context <ctx>] [--json]
+          qrdrop decrypt --envelope <qre2|qre1> --passphrase <secret> [--context <ctx>] [--json]
           qrdrop payload wifi --ssid <ssid> [--password <pw>] [--auth <WPA|WEP|nopass>] [--hidden] [--json]
           qrdrop payload vcard --name <fn> [--org <org>] [--title <title>] [--phone <tel>] [--email <mail>] [--url <url>] [--json]
           qrdrop payload inspect --raw <qr-string> [--json]
@@ -335,7 +335,7 @@ enum QRDropCLI {
 
         if jsonOutput {
             try printJSON([
-                "format": EncryptedPayloadEnvelope.magicHeader,
+                "format": envelope.formatHeader,
                 "context": context,
                 "ciphertextBytes": envelope.ciphertext.count,
                 "envelope": serialized
@@ -384,7 +384,7 @@ enum QRDropCLI {
 
         if jsonOutput {
             try printJSON([
-                "format": EncryptedPayloadEnvelope.magicHeader,
+                "format": envelope.formatHeader,
                 "plaintextBytes": plaintext.count,
                 "text": text
             ])

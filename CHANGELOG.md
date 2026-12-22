@@ -2,6 +2,23 @@
 
 All notable changes to `QRDrop` are documented in this file.
 
+## [0.4.0] - 2026-12-22
+
+### Security
+- Passphrase encryption now uses a slow password KDF. Before this release the `QRE1` envelope ran plain HKDF-SHA256 over the passphrase, so weak passphrases could be brute-forced quickly. New transfers derive the key with PBKDF2-HMAC-SHA256 (CommonCrypto `CCKeyDerivationPBKDF`, 1,000,000 iterations by default, fresh 16-byte random salt per transfer), then HKDF-SHA256 for context separation. One derivation takes about 156-176 ms on an Apple M4. Apple frameworks do not offer scrypt or Argon2id, and no third-party crypto was added.
+- Receivers accept header iteration counts only between 100,000 and 4,000,000 and reject anything else (`kdfParametersOutOfBounds`) before running the KDF. Unknown KDF identifiers are rejected (`unsupportedKDF`).
+- Envelope salts and nonces now come from `SecRandomCopyBytes`.
+
+### Changed (format)
+- New envelope format `QRE2`. String: `QRE2|p1|<iterations>|<salt>|<nonce>|<tag>|<ciphertext>`. Binary: `[4B "QRE2"][1B KDF id 0x01][4B iterations, big-endian][16B salt][12B nonce][16B tag][ciphertext]`. The KDF id, iteration count, salt and nonce are bound into the AES-GCM AAD, so editing the header or relabelling a `QRE2` body as `QRE1` fails authentication.
+- Every new encrypted transfer (`QRF2` packets, `QRFF` fountain droplets, `qrdrop encrypt`) writes `QRE2`. `QRPayloadInspector` reports `qre2` for new envelopes and `qre1` for legacy ones; the CLI JSON `format` field reports the envelope's actual format.
+
+### Backward compatibility
+- `QRE1` envelopes and encrypted transfers made by v0.2.x-v0.3.x still decrypt (verified against fixtures produced by the v0.3.0 CLI). Nothing writes `QRE1` any more. Receivers on v0.3.0 or older cannot open `QRE2` transfers, so update both sides.
+
+### Tests
+- Added `PasswordKDFTests`: v0.3.0 `QRE1` envelope and encrypted `QRF2` packet fixtures, `QRE2` round trip (envelope, binary container, packet pipeline), wrong passphrase and context, salt and iteration tampering, unknown KDF id, downgrade to `QRE1`, iteration bounds (rejected with no KDF work), the RFC 7914 PBKDF2-HMAC-SHA256 vector, and a timing measurement. 23 tests total.
+
 ## [0.3.0] - 2026-12-22
 
 ### Security

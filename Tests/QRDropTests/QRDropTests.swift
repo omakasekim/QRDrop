@@ -4,7 +4,7 @@ import XCTest
 final class QRDropTests: XCTestCase {
 
     func testVersionConstant() {
-        XCTAssertEqual(QRDropVersion.current, "0.3.0")
+        XCTAssertEqual(QRDropVersion.current, "0.4.0")
     }
 
     func testCRC32StandardVectors() {
@@ -225,7 +225,8 @@ final class QRDropTests: XCTestCase {
             salt: parsed.salt,
             nonce: parsed.nonce,
             tag: parsed.tag,
-            ciphertext: tamperedCipher
+            ciphertext: tamperedCipher,
+            kdf: parsed.kdf
         )
         XCTAssertThrowsError(try tamperedEnvelope.open(passphrase: "correct-horse-battery-staple", context: "session-42")) { err in
             XCTAssertEqual(err as? CryptoEnvelopeError, .authenticationFailed)
@@ -351,7 +352,7 @@ final class QRDropTests: XCTestCase {
         XCTAssertEqual(QRPayloadInspector.inspect(vcardStr).typeIdentifier, "vcard")
 
         let envStr = try EncryptedPayloadEnvelope.seal(plaintext: Data("hi".utf8), passphrase: "pw").serialize()
-        XCTAssertEqual(QRPayloadInspector.inspect(envStr).typeIdentifier, "qre1")
+        XCTAssertEqual(QRPayloadInspector.inspect(envStr).typeIdentifier, "qre2")
 
         let pktV1 = TransferPacket(
             fileID: "id1",
