@@ -4,7 +4,7 @@ import XCTest
 final class QRDropTests: XCTestCase {
 
     func testVersionConstant() {
-        XCTAssertEqual(QRDropVersion.current, "0.4.0")
+        XCTAssertEqual(QRDropVersion.current, "0.4.1")
     }
 
     func testCRC32StandardVectors() {
@@ -390,7 +390,7 @@ final class QRDropTests: XCTestCase {
     }
 
     @MainActor
-    func testQRGeneratorAndReceiverViewModelIntegration() throws {
+    func testQRGeneratorAndReceiverViewModelIntegration() async throws {
         let image = QRGenerator.makeQRCode(from: "QRDrop v0.2.0 optical test", targetSize: 256)
         XCTAssertNotNil(image)
         XCTAssertEqual(image?.width, 256)
@@ -411,10 +411,12 @@ final class QRDropTests: XCTestCase {
 
         for droplet in droplets {
             receiverVM.processScannedCode(droplet.serialize())
-            if receiverVM.completedFile != nil {
+            if receiverVM.isDecrypting || receiverVM.completedFile != nil {
                 break
             }
         }
+        // Decryption runs off the main actor (v0.4.1); wait for it to publish.
+        await receiverVM.waitForPendingWork()
 
         XCTAssertNotNil(receiverVM.completedFile)
         XCTAssertEqual(receiverVM.completedFile?.name, "vm_test.txt")

@@ -5,6 +5,81 @@ import CryptoKit
 import AudioToolbox
 #endif
 
+/// Checksum, decryption and decompression of a completed transfer stream.
+///
+/// PBKDF2 for a QRE2 envelope takes about 0.2 s, so the receiver runs this off
+/// the main actor (`finalizeInBackground`) and publishes the result back.
+public nonisolated struct ReceivedStreamFinalizer: Sendable {
+    public enum Failure: Error, Equatable, Sendable {
+        case checksumMismatch
+        case passphraseRequired
+        case decryptionFailed
+        case decompressionFailed
+        case cancelled
+    }
+
+    public var stream: Data
+    public var sha256Prefix: String
+    public var flags: PacketFlags
+    public var protocolVersion: Int
+    public var originalSize: Int
+    public var passphrase: String
+    public var context: String
+
+    public init(stream: Data, sha256Prefix: String, flags: PacketFlags, protocolVersion: Int,
+                originalSize: Int, passphrase: String, context: String) {
+        self.stream = stream
+        self.sha256Prefix = sha256Prefix
+        self.flags = flags
+        self.protocolVersion = protocolVersion
+        self.originalSize = originalSize
+        self.passphrase = passphrase
+        self.context = context
+    }
+
+    public var needsDecryption: Bool { flags.contains(.encryptedAESGCM) }
+
+    /// Synchronous pipeline; call it from a background task.
+    public func finalize() -> Result<Data, Failure> {
+        if !sha256Prefix.isEmpty && !DataCompressor.verifySHA256(stream, expectedHexOrPrefix: sha256Prefix) {
+            return .failure(.checksumMismatch)
+        }
+        let decrypted: Data
+        if needsDecryption {
+            guard !passphrase.isEmpty else { return .failure(.passphraseRequired) }
+            guard !Task.isCancelled else { return .failure(.cancelled) }
+            do {
+                decrypted = try EncryptedPayloadEnvelope.unpackBinary(
+                    packed: stream, passphrase: passphrase, context: context)
+            } catch {
+                return .failure(.decryptionFailed)
+            }
+        } else {
+            decrypted = stream
+        }
+        guard !Task.isCancelled else { return .failure(.cancelled) }
+        let isCompressed = protocolVersion == 1 ? true : flags.contains(.zlibCompressed)
+        guard let data = DataCompressor.decompressBounded(
+            decrypted, isCompressed: isCompressed, expectedSize: originalSize) else {
+            return .failure(.decompressionFailed)
+        }
+        return .success(data)
+    }
+
+    /// Runs `finalize()` on a background executor. Cancelling the calling task
+    /// cancels the work: it stops before the KDF or decompression step it has
+    /// not started yet, and reports `.cancelled`.
+    public func finalizeInBackground() async -> Result<Data, Failure> {
+        let work = Task.detached(priority: .userInitiated) { self.finalize() }
+        return await withTaskCancellationHandler {
+            let result = await work.value
+            return Task.isCancelled ? .failure(.cancelled) : result
+        } onCancel: {
+            work.cancel()
+        }
+    }
+}
+
 @MainActor
 @Observable
 public final class ReceiverViewModel {
@@ -38,6 +113,12 @@ public final class ReceiverViewModel {
     public var statusMessage: String = "카메라를 맥 화면의 QR 코드에 비춰주세요"
     #endif
     public var errorMessage: String?
+    /// True while a completed stream is being decrypted off the main actor.
+    public private(set) var isDecrypting: Bool = false
+
+    // 백그라운드 복호화/압축 해제 작업과 세대 번호 (reset 또는 새 전송이면 결과를 버림)
+    private var finalizeTask: Task<Void, Never>?
+    private var finalizeGeneration: Int = 0
 
     // FPS 계산용 카운터
     private var scanTimestamps: [Date] = []
@@ -135,6 +216,7 @@ public final class ReceiverViewModel {
         recordScanEvent()
 
         if activeFileID != droplet.fileID || fountainDecoder == nil {
+            cancelPendingWork()
             activeFileID = droplet.fileID
             fileName = droplet.fileName
             originalSize = droplet.originalSize
@@ -172,12 +254,14 @@ public final class ReceiverViewModel {
             statusMessage = "파운틴 수신 중: \(decoder.rank) / \(totalChunks) 블록 (\(Int(progress * 100))%)"
         }
 
-        if let streamData = decoder.reconstructedStream() {
+        // 이미 완료됐거나 복호화 중이면 남은 드롭릿으로 다시 복호화하지 않음
+        if completedFile == nil, finalizeTask == nil, let streamData = decoder.reconstructedStream() {
             finalizeReconstructedStream(streamData)
         }
     }
 
     private func startNewSession(with packet: TransferPacket) {
+        cancelPendingWork()
         activeFileID = packet.fileID
         fileName = packet.fileName
         originalSize = packet.originalSize
@@ -214,68 +298,108 @@ public final class ReceiverViewModel {
     }
 
     private func finalizeReconstructedStream(_ fullStreamData: Data) {
-        guard let startTime = transferStartTime else { return }
+        guard let startTime = transferStartTime, finalizeTask == nil else { return }
         let duration = max(0.1, Date().timeIntervalSince(startTime))
 
-        // 체크섬 검증 (8자리 prefix 또는 64자리 SHA-256 모두 지원)
-        if !sha256Prefix.isEmpty && !DataCompressor.verifySHA256(fullStreamData, expectedHexOrPrefix: sha256Prefix) {
+        let finalizer = ReceivedStreamFinalizer(
+            stream: fullStreamData,
+            sha256Prefix: sha256Prefix,
+            flags: activeFlags,
+            protocolVersion: activeProtocolVersion,
+            originalSize: originalSize,
+            passphrase: decryptionPassphrase,
+            context: activeFileID ?? ""
+        )
+        if finalizer.needsDecryption && finalizer.passphrase.isEmpty {
+            errorMessage = "암호화된 전송입니다. 복호화 패스프레이즈가 필요합니다."
+            statusMessage = "복호화 패스프레이즈 필요"
+            return
+        }
+
+        isDecrypting = finalizer.needsDecryption
+        statusMessage = finalizer.needsDecryption ? "복호화 중…" : "데이터 검증 및 압축 해제 중…"
+        finalizeGeneration += 1
+        let generation = finalizeGeneration
+        let fileID = activeFileID ?? UUID().uuidString
+        let name = fileName
+
+        // PBKDF2 (약 0.2초)와 압축 해제는 백그라운드에서, 결과는 메인 액터에서 반영
+        finalizeTask = Task { [weak self] in
+            let result = await finalizer.finalizeInBackground()
+            guard let self, !Task.isCancelled, generation == self.finalizeGeneration else { return }
+            self.finalizeTask = nil
+            self.isDecrypting = false
+            self.publishFinalizeResult(result, fileID: fileID, name: name, duration: duration)
+        }
+    }
+
+    private func publishFinalizeResult(
+        _ result: Result<Data, ReceivedStreamFinalizer.Failure>,
+        fileID: String, name: String, duration: TimeInterval
+    ) {
+        switch result {
+        case .failure(.checksumMismatch):
             errorMessage = "데이터 체크섬 불일치 (전송 오류)"
             statusMessage = "체크섬 검증 실패"
-            return
-        }
-
-        // 암호화된 스트림인 경우 복호화
-        let decryptedStream: Data
-        if activeFlags.contains(.encryptedAESGCM) {
-            guard !decryptionPassphrase.isEmpty else {
-                errorMessage = "암호화된 전송입니다. 복호화 패스프레이즈가 필요합니다."
-                statusMessage = "복호화 패스프레이즈 필요"
-                return
-            }
-            do {
-                decryptedStream = try EncryptedPayloadEnvelope.unpackBinary(
-                    packed: fullStreamData,
-                    passphrase: decryptionPassphrase,
-                    context: activeFileID ?? ""
-                )
-            } catch {
-                errorMessage = "AES-GCM 복호화 및 인증 실패"
-                statusMessage = "복호화 실패"
-                return
-            }
-        } else {
-            decryptedStream = fullStreamData
-        }
-
-        // 압축 해제
-        let isCompressed = activeProtocolVersion == 1 ? true : activeFlags.contains(.zlibCompressed)
-        guard let finalData = DataCompressor.decompressBounded(
-            decryptedStream,
-            isCompressed: isCompressed,
-            expectedSize: originalSize
-        ) else {
+        case .failure(.passphraseRequired):
+            errorMessage = "암호화된 전송입니다. 복호화 패스프레이즈가 필요합니다."
+            statusMessage = "복호화 패스프레이즈 필요"
+        case .failure(.decryptionFailed):
+            errorMessage = "AES-GCM 복호화 및 인증 실패"
+            statusMessage = "복호화 실패"
+        case .failure(.decompressionFailed):
             errorMessage = "파일 압축 해제 실패"
             statusMessage = "압축 해제 실패"
-            return
+        case .failure(.cancelled):
+            break
+        case .success(let finalData):
+            let fileInfo = TransferredFileInfo(
+                id: fileID,
+                name: name,
+                size: finalData.count,
+                data: finalData,
+                transferDuration: duration
+            )
+            completedFile = fileInfo
+            showCompletionSheet = true
+            isReceiving = false
+            statusMessage = "전송 완료! (\(fileInfo.formattedSize), \(String(format: "%.1f", duration))초)"
+            triggerSuccessFeedback()
         }
+    }
 
-        let fileInfo = TransferredFileInfo(
-            id: activeFileID ?? UUID().uuidString,
-            name: fileName,
-            size: finalData.count,
-            data: finalData,
-            transferDuration: duration
-        )
+    /// Cancels an in-flight decrypt and discards its result. Called by `reset()`,
+    /// when a new transfer starts, and when the receiver view goes away.
+    public func cancelPendingWork() {
+        guard let task = finalizeTask else { return }
+        task.cancel()
+        finalizeTask = nil
+        finalizeGeneration += 1
+        isDecrypting = false
+        statusMessage = "복호화 취소됨"
+    }
 
-        completedFile = fileInfo
-        showCompletionSheet = true
-        isReceiving = false
-        statusMessage = "전송 완료! (\(fileInfo.formattedSize), \(String(format: "%.1f", duration))초)"
+    /// Starts finalizing again if every chunk is in but no result was published,
+    /// e.g. after `cancelPendingWork()` or after a failed decrypt.
+    public func finalizeIfReady() {
+        guard isReceiving, completedFile == nil, finalizeTask == nil else { return }
+        if let decoder = fountainDecoder {
+            if let stream = decoder.reconstructedStream() {
+                finalizeReconstructedStream(stream)
+            }
+        } else if totalChunks > 0 && receivedChunks.count == totalChunks {
+            assembleAndFinalize()
+        }
+    }
 
-        triggerSuccessFeedback()
+    /// Waits for the in-flight finalize work, if any (for tests and callers that
+    /// need the outcome).
+    public func waitForPendingWork() async {
+        await finalizeTask?.value
     }
 
     public func reset() {
+        cancelPendingWork()
         activeFileID = nil
         fileName = ""
         originalSize = 0

@@ -40,6 +40,12 @@ public struct ReceiverView: View {
                     .padding(.bottom, 20)
             }
         }
+        .onAppear {
+            viewModel.finalizeIfReady()
+        }
+        .onDisappear {
+            viewModel.cancelPendingWork()
+        }
         .sheet(isPresented: $viewModel.showCompletionSheet) {
             if let file = viewModel.completedFile {
                 CompletedFileSheet(file: file) {
@@ -115,10 +121,17 @@ public struct ReceiverView: View {
     
     private var bottomStatusCard: some View {
         VStack(spacing: 12) {
-            Text(viewModel.statusMessage)
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(.white)
-                .multilineTextAlignment(.center)
+            HStack(spacing: 8) {
+                if viewModel.isDecrypting {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(.white)
+                }
+                Text(viewModel.statusMessage)
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(.white)
+                    .multilineTextAlignment(.center)
+            }
             
             if viewModel.totalChunks > 0 {
                 // 실시간 청크 수신 매트릭스 그리드

@@ -2,6 +2,16 @@
 
 All notable changes to `QRDrop` are documented in this file.
 
+## [0.4.1] - 2026-12-22
+
+### Fixed
+- The receiver ran the PBKDF2 key derivation (about 0.2 s), checksum and decompression on the main thread when a transfer finished, so the camera preview and UI froze for that time. `ReceiverViewModel` now runs them in a background task (`ReceivedStreamFinalizer.finalizeInBackground`) and publishes the result back on the main actor. While it runs, `isDecrypting` is true and the status reads "복호화 중…" (Decrypting…) next to a spinner.
+- The work is cancelled and its result discarded when the receiver is reset, a new transfer starts, or the receiver view disappears. When the view comes back, `finalizeIfReady()` restarts it if every chunk is already in.
+- Fountain droplets that kept arriving after a transfer was reconstructed started the whole decrypt again for each droplet. They are now ignored while a decrypt is running and once the file is complete.
+
+### Tests
+- Added `ReceiverAsyncFinalizeTests`: the last chunk returns before decryption and shows the decrypting state, success and wrong-passphrase results are published afterwards, a missing passphrase fails without background work, reset and a new transfer during decryption discard the result, cancel-then-resume completes, late fountain droplets do not start a second decrypt, and the async finalizer API (success, wrong passphrase, checksum mismatch, cancellation).
+
 ## [0.4.0] - 2026-12-22
 
 ### Security

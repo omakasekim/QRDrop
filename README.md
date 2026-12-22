@@ -4,7 +4,7 @@
 
 ![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20iOS-blue)
 ![Swift](https://img.shields.io/badge/Swift-6.0%2B%20%2F%20SwiftUI-orange)
-![Version](https://img.shields.io/badge/Version-0.4.0-informational)
+![Version](https://img.shields.io/badge/Version-0.4.1-informational)
 ![License](https://img.shields.io/badge/License-MIT-green)
 
 ---
@@ -29,6 +29,12 @@
    - 비행기 모드나 에어갭(Air-gapped) 보안 환경에서도 100% 작동하며, 선택적 `PBKDF2-HMAC-SHA256` + `AES-GCM-256` 암호화 봉투(`QRE2`)를 통해 광학 스니핑을 방지합니다.
 
 ---
+
+## v0.4.1 수신 측 백그라운드 복호화
+
+- 전송이 끝나면 PBKDF2 키 유도(약 0.2초), 체크섬 검증, 압축 해제를 메인 스레드가 아닌 백그라운드 작업에서 실행하고 결과만 메인 액터에서 반영합니다. 그동안 상태 표시줄에 스피너와 "복호화 중…"이 보입니다.
+- 수신기를 초기화하거나, 새 전송이 시작되거나, 수신 화면을 벗어나면 작업을 취소하고 결과를 버립니다. 화면으로 돌아오면 모든 청크가 있을 때 다시 시작합니다.
+- 재구성이 끝난 뒤 계속 들어오는 파운틴 드롭릿이 복호화를 반복 실행하던 문제를 고쳤습니다.
 
 ## v0.4.0 패스프레이즈 KDF 강화 (형식 변경)
 
