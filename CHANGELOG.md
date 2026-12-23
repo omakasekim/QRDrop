@@ -2,7 +2,7 @@
 
 All notable changes to `QRDrop` are documented in this file.
 
-## [Unreleased]
+## [0.5.0] - 2026-12-24
 
 ### Fixed: wrong or lost files
 - Photos (`.jpg`, `.jpeg`, `.png`, `.heic`) were silently scaled to 1000 pixels and re-encoded as JPEG under their old name. Every file is now sent unchanged. Shrinking is an option, off by default, and names the result `.jpg`.
@@ -20,6 +20,7 @@ All notable changes to `QRDrop` are documented in this file.
 ### Security
 - The app had no way to enter a passphrase, although the README promised encryption. Sender and receiver now have one. Typing it while a file plays stops the unencrypted frames at once, and a wrong passphrase can be corrected without scanning again.
 - An empty `--passphrase ""` sent the data unencrypted. It is now an error.
+- `qrdrop encode --v1 --passphrase` made frames that no receiver can open, because `QRF1` cannot mark data as encrypted. It is now an error.
 - Received names lose C1 control characters and bidirectional marks that could disguise an extension. Saving never replaces an existing file under a name the sender chose.
 - Frames that declare more chunks or a longer stream than the file can have are rejected, and collected data is limited by the declared size.
 - The README states what a camera filming the screen learns: everything without a passphrase, and the file name and size even with one.

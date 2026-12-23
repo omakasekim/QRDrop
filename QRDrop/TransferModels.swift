@@ -4,7 +4,7 @@ import Compression
 
 /// Version metadata for QRDrop library, app, and CLI.
 public nonisolated enum QRDropVersion {
-    public static let current = "0.4.1"
+    public static let current = "0.5.0"
 }
 
 /// IEEE 802.3 CRC-32 checksum calculator for per-frame QR packet integrity verification.
@@ -500,6 +500,8 @@ public nonisolated enum TransferEncodingError: Error, Equatable, Sendable, Custo
     case tooManyFrames(limit: Int)
     case invalidFileID
     case emptyPassphrase
+    /// QRF1 frames have no field that says "encrypted", so no receiver could open them.
+    case version1CannotEncrypt
 
     public var description: String {
         switch self {
@@ -507,6 +509,7 @@ public nonisolated enum TransferEncodingError: Error, Equatable, Sendable, Custo
         case .tooManyFrames(let limit): return "this chunk size needs more than \(limit) frames; use a larger one"
         case .invalidFileID: return "the file ID must be 1 to 64 letters, digits, '-' or '_'"
         case .emptyPassphrase: return "the passphrase is empty; nothing would be encrypted"
+        case .version1CannotEncrypt: return "QRF1 frames cannot be encrypted; leave out --v1 or the passphrase"
         }
     }
 
@@ -569,6 +572,7 @@ public nonisolated struct TransferSessionAssembler: Sendable {
         passphrase: String? = nil
     ) throws -> [TransferPacket] {
         try TransferEncodingError.check(dataCount: data.count, fileID: fileID, passphrase: passphrase)
+        guard protocolVersion == 2 || passphrase == nil else { throw TransferEncodingError.version1CannotEncrypt }
         let effectiveChunkSize = max(16, min(chunkSize, TransferPacket.defaultMaxChunkBytes))
         let (compressedPayload, isCompressed) = DataCompressor.compressWithFlag(data)
         var flags: PacketFlags = isCompressed ? [.zlibCompressed] : []

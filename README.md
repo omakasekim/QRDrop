@@ -4,7 +4,7 @@
 
 ![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20iOS-blue)
 ![Swift](https://img.shields.io/badge/Swift-6.0%2B%20%2F%20SwiftUI-orange)
-![Version](https://img.shields.io/badge/Version-0.4.1-informational)
+![Version](https://img.shields.io/badge/Version-0.5.0-informational)
 ![License](https://img.shields.io/badge/License-MIT-green)
 
 ---

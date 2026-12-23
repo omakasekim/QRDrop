@@ -4,7 +4,7 @@ import XCTest
 final class QRDropTests: XCTestCase {
 
     func testVersionConstant() {
-        XCTAssertEqual(QRDropVersion.current, "0.4.1")
+        XCTAssertEqual(QRDropVersion.current, "0.5.0")
     }
 
     func testCRC32StandardVectors() {
@@ -422,5 +422,15 @@ final class QRDropTests: XCTestCase {
         XCTAssertEqual(receiverVM.completedFile?.name, "vm_test.txt")
         XCTAssertEqual(receiverVM.completedFile?.data, payload)
         XCTAssertEqual(receiverVM.progress, 1.0, accuracy: 0.001)
+    }
+
+    func testVersion1RefusesAPassphraseInsteadOfSendingUnreadableFrames() throws {
+        XCTAssertThrowsError(try TransferSessionAssembler.encodePackets(
+            fileName: "a.txt", data: Data("hello".utf8), fileID: "abc", chunkSize: 300,
+            protocolVersion: 1, passphrase: "secret")) {
+            XCTAssertEqual($0 as? TransferEncodingError, .version1CannotEncrypt)
+        }
+        XCTAssertNoThrow(try TransferSessionAssembler.encodePackets(
+            fileName: "a.txt", data: Data("hello".utf8), fileID: "abc", chunkSize: 300, protocolVersion: 1))
     }
 }
