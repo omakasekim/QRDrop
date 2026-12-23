@@ -30,10 +30,16 @@ let package = Package(
                 "ContentView.swift",
                 "SenderView.swift",
                 "ReceiverView.swift",
-                "CameraScannerView.swift"
+                "CameraScannerView.swift",
+                "KeepsScreenOn.swift"
             ],
             sources: [
                 "TransferModels.swift",
+                "TransferSession.swift",
+                "TransferFrameSource.swift",
+                "PhotoShrinker.swift",
+                "ReceivedFileStore.swift",
+                "ScreenKeeper.swift",
                 "FountainCoder.swift",
                 "CryptoEnvelope.swift",
                 "StructuredPayloads.swift",

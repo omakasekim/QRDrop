@@ -100,46 +100,23 @@ public struct ContentView: View {
         selectedMode = .receiver
         
         let sampleData = """
-        축하합니다! QRDrop 오프라인 파일 전송이 성공했습니다.
+        가상 수신 테스트입니다.
         
-        - 파일명: offline_secret_doc.txt
-        - 전송 방식: 고속 애니메이션 QR 광학 시퀀스
-        - 무결성 검증: SHA-256 Checksum 일치
-        - 네트워크 상태: 비행기 모드에서도 100% 작동
+        이 파일은 카메라를 거치지 않았습니다. 앱 안에서 프레임으로 나눈 뒤
+        순서를 섞어 수신기에 넣고, SHA-256으로 확인해 다시 조립했습니다.
+        실제 전송은 다른 기기의 카메라로 확인하세요.
+        """
         
-        이 파일은 맥에서 송신되어 카메라 프레임 단위로 수신 및 조립되었습니다.
-        """.data(using: .utf8)!
-        
-        let originalSize = sampleData.count
-        let compressed = DataCompressor.compress(sampleData)
-        let sha = DataCompressor.sha256Prefix(for: compressed)
-        let chunkSize = 60
-        let total = Int(ceil(Double(compressed.count) / Double(chunkSize)))
-        let fileID = "sim" + UUID().uuidString.prefix(5).lowercased()
-        
-        var packets: [TransferPacket] = []
-        for i in 0..<total {
-            let start = i * chunkSize
-            let end = min(start + chunkSize, compressed.count)
-            let chunk = compressed.subdata(in: start..<end)
-            packets.append(TransferPacket(
-                fileID: fileID,
-                chunkIndex: i,
-                totalChunks: total,
-                fileName: "offline_secret_doc.txt",
-                originalSize: originalSize,
-                sha256Prefix: sha,
-                payloadData: chunk
-            ))
-        }
-        
-        let shuffled = packets.shuffled()
+        let frames = (try? TransferSessionAssembler.encodePackets(
+            fileName: "simulation.txt", data: Data(sampleData.utf8), chunkSize: 60
+        ).map { $0.serialize() }) ?? []
+        let shuffled = frames.shuffled()
         
         Task {
             for packet in shuffled {
                 try? await Task.sleep(nanoseconds: 120_000_000)
                 await MainActor.run {
-                    receiverVM.processScannedCode(packet.serialize())
+                    receiverVM.processScannedCode(packet)
                 }
             }
             await MainActor.run {

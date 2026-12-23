@@ -51,13 +51,25 @@ public struct SenderView: View {
                 viewModel.errorMessage = "파일 선택 실패: \(error.localizedDescription)"
             }
         }
+        .keepsScreenOn("sender", while: viewModel.isPlaying, bright: true)
+        .onDisappear {
+            viewModel.stopPlayback()
+            viewModel.stopAutoPage()
+        }
         #if canImport(PhotosUI)
         .onChange(of: selectedPhotoItem) { _, newItem in
             guard let item = newItem else { return }
+            selectedPhotoItem = nil
             Task {
-                if let data = try? await item.loadTransferable(type: Data.self) {
+                guard let data = try? await item.loadTransferable(type: Data.self) else {
+                    viewModel.errorMessage = "앨범에서 항목을 읽지 못했습니다."
+                    return
+                }
+                do {
                     let isVideo = item.supportedContentTypes.contains(where: { $0.conforms(to: .movie) || $0.conforms(to: .video) })
-                    let ext = isVideo ? "mp4" : "jpg"
+                    // 내용은 바꾸지 않으므로 확장자도 실제 형식을 따름
+                    let ext = item.supportedContentTypes.lazy.compactMap(\.preferredFilenameExtension).first
+                        ?? (isVideo ? "mov" : "jpg")
                     let prefix = isVideo ? "동영상" : "사진"
                     let name = "\(prefix)_\(Int(Date().timeIntervalSince1970)).\(ext)"
                     await MainActor.run {
@@ -181,20 +193,28 @@ public struct SenderView: View {
             }
             .frame(maxWidth: maxSize, maxHeight: maxSize)
             
+            if viewModel.totalPages > 1 {
+                pageControls
+            }
+            
             HStack(spacing: 6) {
                 Image(systemName: "camera.fill")
                     .foregroundStyle(.blue)
                     .font(.caption2)
                 #if os(macOS)
-                Text("아이폰 카메라로 비추면 즉시 복사됩니다")
+                Text("아이폰 카메라나 QRDrop의 [받기]로 비추세요")
                     .font(.caption2.bold())
                     .foregroundStyle(.secondary)
                 #else
-                Text("맥 카메라로 비추면 즉시 복사됩니다")
+                Text("맥 QRDrop의 [받기]로 비추세요")
                     .font(.caption2.bold())
                     .foregroundStyle(.secondary)
                 #endif
             }
+            Text("텍스트 QR은 암호화되지 않습니다. 화면을 찍는 카메라는 모두 읽을 수 있습니다.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
         }
     }
 
@@ -202,128 +222,41 @@ public struct SenderView: View {
     
     private var fileTransferModeView: some View {
         VStack(spacing: 0) {
-            if viewModel.selectedFileName == nil || viewModel.selectedFileName == "직접 입력 메모" {
-                dropZoneView
-            } else {
+            if viewModel.hasFile {
                 binaryAnimationQRView
+            } else {
+                dropZoneView
             }
         }
     }
     
-    // MARK: - 3. 파일 텍스트 페이지 뷰
+    // MARK: - 3. 긴 텍스트의 페이지 이동
     
-    private var textPageQRView: some View {
-        VStack(spacing: 10) {
-            // 상단 파일 정보 바
-            HStack(spacing: 10) {
-                Image(systemName: "doc.text.fill")
-                    .font(.title3)
-                    .foregroundStyle(.blue)
-                
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(viewModel.selectedFileName ?? "파일")
-                        .font(.subheadline.bold())
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    
-                    Text("\(viewModel.formattedOriginalSize) | 텍스트 모드")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                
-                Spacer()
-                
-                Button {
-                    viewModel.stopAutoPage()
-                    viewModel.selectedFileName = nil
-                    viewModel.currentQRImage = nil
-                } label: {
-                    Label("다른 파일", systemImage: "xmark.circle.fill")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
+    private var pageControls: some View {
+        HStack(spacing: 12) {
+            Button {
+                viewModel.previousPage()
+            } label: {
+                Image(systemName: "chevron.left")
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
-            .padding(.horizontal, 12)
+            .buttonStyle(.bordered)
             
-            Spacer(minLength: 4)
-            
-            ZStack {
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .fill(Color.white)
-                    .shadow(color: .black.opacity(0.12), radius: 14, x: 0, y: 6)
-                
-                if let qr = viewModel.currentQRImage {
-                    Image(decorative: qr, scale: 1.0)
-                        .resizable()
-                        .interpolation(.none)
-                        .scaledToFit()
-                        .padding(18)
-                } else {
-                    ProgressView()
-                }
+            Button {
+                viewModel.toggleAutoPage()
+            } label: {
+                Image(systemName: viewModel.isAutoPagePlaying ? "pause.fill" : "play.fill")
             }
-            .frame(maxWidth: 340, maxHeight: 340)
+            .buttonStyle(.bordered)
             
-            Spacer(minLength: 4)
+            Text("\(viewModel.currentPageIndex + 1) / \(viewModel.totalPages) 페이지")
+                .font(.system(.caption, design: .monospaced, weight: .bold))
             
-            if viewModel.totalPages > 1 {
-                HStack(spacing: 12) {
-                    Button {
-                        viewModel.previousPage()
-                    } label: {
-                        Image(systemName: "chevron.left")
-                    }
-                    .buttonStyle(.bordered)
-                    
-                    Button {
-                        viewModel.toggleAutoPage()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: viewModel.isAutoPagePlaying ? "pause.fill" : "play.fill")
-                            Text(viewModel.isAutoPagePlaying ? "자동 넘김 중" : "일시 정지")
-                        }
-                        .font(.caption.bold())
-                    }
-                    .buttonStyle(.borderedProminent)
-                    
-                    Text("\(viewModel.currentPageIndex + 1) / \(viewModel.totalPages) 페이지")
-                        .font(.system(.caption, design: .monospaced, weight: .bold))
-                    
-                    Button {
-                        viewModel.nextPage()
-                    } label: {
-                        Image(systemName: "chevron.right")
-                    }
-                    .buttonStyle(.bordered)
-                }
-                .padding(.horizontal, 12)
+            Button {
+                viewModel.nextPage()
+            } label: {
+                Image(systemName: "chevron.right")
             }
-            
-            VStack(spacing: 4) {
-                HStack(spacing: 6) {
-                    Image(systemName: "camera.fill")
-                        .foregroundStyle(.blue)
-                        .font(.caption)
-                    #if os(macOS)
-                    Text("아이폰 카메라를 켜서 비추세요!")
-                        .font(.subheadline.bold())
-                    #else
-                    Text("맥 카메라를 켜서 비추세요!")
-                        .font(.subheadline.bold())
-                    #endif
-                }
-                Text("노란 박스 또는 우측 하단 [복사] 버튼을 누르면 내용이 바로 복사됩니다.")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-            }
-            .frame(maxWidth: .infinity, alignment: .center)
-            .padding(.horizontal, 12)
-            .padding(.bottom, 12)
+            .buttonStyle(.bordered)
         }
     }
     
@@ -344,17 +277,20 @@ public struct SenderView: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                         
-                        Text("\(viewModel.formattedOriginalSize) | 총 \(viewModel.packets.count)개 프레임 | \(Int(viewModel.fps)) FPS 자동 전송")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                        if let frames = viewModel.frameSource {
+                            Text("\(ByteCountFormatter.string(fromByteCount: Int64(frames.originalSize), countStyle: .file)) | 최소 \(frames.minimumFrameCount)개 프레임 | \(frames.isEncrypted ? "암호화됨" : "암호화 안 됨")")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Text("\(Int(viewModel.fps)) FPS에서 빨라도 \(Duration.seconds(viewModel.minimumDuration).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .abbreviated)))")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     
                     Spacer()
                     
                     Button {
-                        viewModel.stopPlayback()
-                        viewModel.selectedFileName = nil
-                        viewModel.currentQRImage = nil
+                        viewModel.cancelFile()
                     } label: {
                         Label("다른 파일", systemImage: "xmark.circle.fill")
                             .font(.caption)
@@ -379,11 +315,16 @@ public struct SenderView: View {
                             .interpolation(.none)
                             .scaledToFit()
                             .padding(14)
+                    } else if viewModel.needsPreparation {
+                        Button("이 설정으로 보내기") {
+                            viewModel.prepareAgain()
+                        }
+                        .buttonStyle(.borderedProminent)
                     } else {
                         ProgressView()
                     }
                 }
-                .frame(maxWidth: 280, maxHeight: 280)
+                .frame(maxWidth: 280, minHeight: 200, maxHeight: 280)
                 
                 // 프레임 이동 및 재생 토글 바
                 HStack(spacing: 12) {
@@ -405,7 +346,7 @@ public struct SenderView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     
-                    Text("\(viewModel.currentChunkIndex + 1) / \(max(1, viewModel.packets.count))")
+                    Text("프레임 \(viewModel.framePosition + 1)")
                         .font(.system(.caption, design: .monospaced, weight: .bold))
                     
                     Button {
@@ -451,6 +392,9 @@ public struct SenderView: View {
                 .background(Color.purple.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
                 .padding(.horizontal, 12)
                 
+                sendOptions
+                    .padding(.horizontal, 12)
+                
                 // 하단 안내 문구
                 VStack(spacing: 2) {
                     HStack(spacing: 4) {
@@ -465,7 +409,7 @@ public struct SenderView: View {
                             .font(.subheadline.bold())
                         #endif
                     }
-                    Text("실시간 QR 스트림으로 사진, PDF, PPT 등 모든 파일이 무선 복원됩니다.")
+                    Text("받는 쪽에 완료가 표시될 때까지 계속 재생하세요. 중간부터 비춰도 됩니다.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -508,6 +452,21 @@ public struct SenderView: View {
         }
     }
     
+    // MARK: - 전송 옵션 (암호화, 사진 줄이기)
+    
+    private var sendOptions: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            SecureField("패스프레이즈 (비우면 암호화하지 않음)", text: $viewModel.passphrase)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit { if viewModel.needsPreparation { viewModel.prepareAgain() } }
+            Text("암호화해도 파일 이름과 크기는 화면을 찍는 카메라에 보입니다.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Toggle("사진을 1000픽셀 JPEG로 줄여 보내기 (원본과 달라짐)", isOn: $viewModel.shrinksPhotos)
+                .font(.caption)
+        }
+    }
+    
     // MARK: - 5. Drop Zone View (모든 파일 지원)
     
     private var dropZoneView: some View {
@@ -543,7 +502,7 @@ public struct SenderView: View {
                             .font(.headline)
                             .multilineTextAlignment(.center)
                         
-                        Text("사진, PDF, PPT, Word, Excel, 코드, 압축파일 등 모든 형식 지원\n초고속 광학 애니메이션 스트림으로 즉시 전송됩니다.")
+                        Text("사진, PDF, PPT, Word, Excel, 코드, 압축파일 등 모든 형식을 원본 그대로 보냅니다.\n1MB에 약 1분 이상 걸리므로 작은 파일에 알맞습니다.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
@@ -590,6 +549,8 @@ public struct SenderView: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
                     .background(Color.purple.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+                    
+                    sendOptions
                     
                     // 파일 및 사진 선택 버튼들
                     HStack(spacing: 10) {
@@ -648,7 +609,7 @@ public struct SenderView: View {
             HStack(spacing: 8) {
                 FeatureBadge(icon: "film.stack.fill", title: "영상·모든 파일 지원", subtitle: "동영상·사진·PDF·PPT")
                 FeatureBadge(icon: "wifi.slash", title: "100% 완전 오프라인", subtitle: "인터넷·블루투스 불필요")
-                FeatureBadge(icon: "hare.fill", title: "초당 최대 60 FPS", subtitle: "아이폰 17 초고속 스트림")
+                FeatureBadge(icon: "hare.fill", title: "초당 최대 60 FPS", subtitle: "카메라에 맞게 조절")
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 12)

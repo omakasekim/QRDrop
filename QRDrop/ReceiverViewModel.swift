@@ -1,9 +1,5 @@
 import Foundation
 import SwiftUI
-import CryptoKit
-#if canImport(AudioToolbox)
-import AudioToolbox
-#endif
 
 /// Checksum, decryption and decompression of a completed transfer stream.
 ///
@@ -83,25 +79,36 @@ public nonisolated struct ReceivedStreamFinalizer: Sendable {
 @MainActor
 @Observable
 public final class ReceiverViewModel {
-    // MARK: - Current Transfer State
-    public var activeFileID: String?
-    public var fileName: String = ""
-    public var originalSize: Int = 0
-    public var sha256Prefix: String = ""
-    public var totalChunks: Int = 0
-    public var activeFlags: PacketFlags = [.zlibCompressed]
-    public var activeProtocolVersion: Int = 1
-    public var decryptionPassphrase: String = ""
+    /// Moments the view may answer with a haptic or a sound. The model itself stays silent.
+    public enum Feedback: Sendable {
+        case transferFound, progress, completed
+    }
+    public var onFeedback: (@MainActor (Feedback) -> Void)?
 
-    // 수신된 청크 딕셔너리 [chunkIndex: Data]
-    public var receivedChunks: [Int: Data] = [:]
-    public var receivedIndices: Set<Int> = []
-    public var fountainDecoder: FountainDecoder?
+    // MARK: - Current Transfer State
+    private var store = TransferSessionStore()
+
+    public var activeFileID: String? { store.active?.identity.fileID }
+    public var fileName: String { store.active?.fileName ?? "" }
+    public var originalSize: Int { store.active?.identity.originalSize ?? 0 }
+    public var totalChunks: Int { store.active?.identity.totalChunks ?? 0 }
+    public var isEncrypted: Bool { store.active?.flags.contains(.encryptedAESGCM) ?? false }
+    /// Set before or during an encrypted transfer; then call `finalizeIfReady()`.
+    public var decryptionPassphrase: String = ""
+    /// True while a complete encrypted transfer waits for a (correct) passphrase.
+    public private(set) var needsPassphrase: Bool = false
+
+    /// Text of a scanned code that is not part of a file transfer.
+    public var scannedText: String?
+
+    /// Received chunks, or for a fountain transfer as many positions as blocks are known.
+    public var receivedIndices: Set<Int> {
+        guard let session = store.active else { return [] }
+        return session.decoder == nil ? Set(session.chunks.keys) : Set(0..<session.receivedCount)
+    }
 
     // 진행률 및 상태
     public var isReceiving: Bool = false
-    public var transferStartTime: Date?
-    public var lastPacketReceiveTime: Date?
     public var scanRateFPS: Double = 0.0
 
     // 완료된 파일
@@ -119,6 +126,9 @@ public final class ReceiverViewModel {
     // 백그라운드 복호화/압축 해제 작업과 세대 번호 (reset 또는 새 전송이면 결과를 버림)
     private var finalizeTask: Task<Void, Never>?
     private var finalizeGeneration: Int = 0
+    /// The last finished transfer. Its sender usually keeps playing, so its frames are ignored until a reset.
+    private var finishedIdentity: TransferIdentity?
+    public private(set) var isIgnoringFinishedTransfer: Bool = false
 
     // FPS 계산용 카운터
     private var scanTimestamps: [Date] = []
@@ -130,25 +140,19 @@ public final class ReceiverViewModel {
         return Double(receivedCount) / Double(totalChunks)
     }
 
-    public var receivedCount: Int {
-        if let decoder = fountainDecoder {
-            return decoder.rank
-        }
-        return receivedChunks.count
-    }
+    public var receivedCount: Int { store.active?.receivedCount ?? 0 }
 
     public var missingIndices: [Int] {
-        guard totalChunks > 0 else { return [] }
-        if let decoder = fountainDecoder {
-            let remaining = max(0, totalChunks - decoder.rank)
-            return Array(0..<remaining)
+        guard let session = store.active else { return [] }
+        if session.decoder != nil {
+            return Array(0..<(session.identity.totalChunks - session.receivedCount))
         }
-        return (0..<totalChunks).filter { !receivedIndices.contains($0) }
+        return (0..<session.identity.totalChunks).filter { session.chunks[$0] == nil }
     }
 
     public var missingChunksSummary: String {
-        if let decoder = fountainDecoder {
-            let remaining = max(0, decoder.sourceBlocks - decoder.rank)
+        if store.active?.decoder != nil {
+            let remaining = totalChunks - receivedCount
             if remaining == 0 {
                 return "모든 파운틴 블록 복원 완료"
             }
@@ -172,156 +176,80 @@ public final class ReceiverViewModel {
     // MARK: - Processing Scanned Codes
 
     public func processScannedCode(_ text: String) {
-        if text.hasPrefix(FountainDroplet.magicHeader + "|") {
-            guard let droplet = FountainDroplet.deserialize(from: text) else {
-                return
+        // A finished file stays until the user has saved or closed it.
+        guard completedFile == nil else { return }
+        guard let frame = TransferFrame(text) else {
+            if !isReceiving, !text.isEmpty, !TransferFrame.hasFrameHeader(text), scannedText != text {
+                scannedText = text
+                statusMessage = "텍스트를 읽었습니다"
             }
-            processFountainDroplet(droplet)
-            return
-        }
-
-        guard let packet = TransferPacket.deserialize(from: text) else {
             return
         }
 
         recordScanEvent()
 
-        // 새 전송 세션 시작 감지
-        if activeFileID != packet.fileID || fountainDecoder != nil {
-            startNewSession(with: packet)
-        } else if packet.totalChunks != totalChunks || packet.originalSize != originalSize {
+        if frame.identity == finishedIdentity {
+            if !isReceiving {
+                isIgnoringFinishedTransfer = true
+                statusMessage = "이미 받은 파일입니다. 다시 받으려면 초기화를 누르세요."
+            }
             return
         }
+        isIgnoringFinishedTransfer = false
 
-        // 이미 받은 청크인지 확인
-        if receivedIndices.contains(packet.chunkIndex) {
-            return
-        }
-
-        // 청크 저장
-        receivedChunks[packet.chunkIndex] = packet.payloadData
-        receivedIndices.insert(packet.chunkIndex)
-        lastPacketReceiveTime = Date()
-
-        triggerLightHaptic()
-        statusMessage = "수신 중: \(receivedChunks.count) / \(totalChunks) 프레임 (\(Int(progress * 100))%)"
-
-        // 완료 여부 검사
-        if receivedChunks.count == totalChunks {
-            assembleAndFinalize()
-        }
-    }
-
-    private func processFountainDroplet(_ droplet: FountainDroplet) {
-        recordScanEvent()
-
-        if activeFileID != droplet.fileID || fountainDecoder == nil {
+        if store.active?.identity != frame.identity {
+            if finalizeTask != nil {
+                // A new transfer cancels a running decryption once. With two senders in view, doing so
+                // every time would keep both from ever finishing.
+                if store.active?.wasInterrupted == true {
+                    store.addInBackground(frame)
+                    return
+                }
+                store.active?.wasInterrupted = true
+            }
             cancelPendingWork()
-            activeFileID = droplet.fileID
-            fileName = droplet.fileName
-            originalSize = droplet.originalSize
-            sha256Prefix = droplet.sha256Hex
-            totalChunks = droplet.sourceBlocks
-            activeFlags = droplet.flags
-            activeProtocolVersion = 2
-            receivedChunks = [:]
-            receivedIndices = []
-            fountainDecoder = FountainDecoder(
-                fileID: droplet.fileID,
-                sourceBlocks: droplet.sourceBlocks,
-                blockSize: droplet.blockSize,
-                streamLength: droplet.streamLength,
-                originalSize: droplet.originalSize,
-                sha256Hex: droplet.sha256Hex
-            )
+            let isNew = store.activate(for: frame)
             isReceiving = true
-            transferStartTime = Date()
-            completedFile = nil
+            needsPassphrase = false
             errorMessage = nil
-            statusMessage = "새로운 파운틴 파일 전송 감지: \(droplet.fileName)"
-            triggerMediumHaptic()
-        }
-
-        guard var decoder = fountainDecoder else { return }
-        let prevRank = decoder.rank
-        guard decoder.ingest(droplet) else { return }
-        fountainDecoder = decoder
-
-        if decoder.rank > prevRank {
-            receivedIndices = Set(0..<decoder.rank)
-            lastPacketReceiveTime = Date()
-            triggerLightHaptic()
-            statusMessage = "파운틴 수신 중: \(decoder.rank) / \(totalChunks) 블록 (\(Int(progress * 100))%)"
-        }
-
-        // 이미 완료됐거나 복호화 중이면 남은 드롭릿으로 다시 복호화하지 않음
-        if completedFile == nil, finalizeTask == nil, let streamData = decoder.reconstructedStream() {
-            finalizeReconstructedStream(streamData)
-        }
-    }
-
-    private func startNewSession(with packet: TransferPacket) {
-        cancelPendingWork()
-        activeFileID = packet.fileID
-        fileName = packet.fileName
-        originalSize = packet.originalSize
-        sha256Prefix = packet.sha256Prefix
-        totalChunks = packet.totalChunks
-        activeFlags = packet.flags
-        activeProtocolVersion = packet.protocolVersion
-        fountainDecoder = nil
-        receivedChunks = [:]
-        receivedIndices = []
-        isReceiving = true
-        transferStartTime = Date()
-        completedFile = nil
-        errorMessage = nil
-        statusMessage = "새로운 파일 전송 감지: \(packet.fileName)"
-
-        triggerMediumHaptic()
-    }
-
-    private func assembleAndFinalize() {
-        statusMessage = "데이터 조립 및 무결성 검증 중..."
-
-        // 0부터 totalChunks-1까지 정렬하여 압축 데이터 병합
-        var fullStreamData = Data()
-        for i in 0..<totalChunks {
-            guard let chunk = receivedChunks[i] else {
-                errorMessage = "누락된 청크가 있습니다 (#\(i))"
-                return
+            if isNew {
+                scannedText = nil
+                statusMessage = "새로운 파일 전송 감지: \(fileName)"
+                onFeedback?(.transferFound)
             }
-            fullStreamData.append(chunk)
         }
 
-        finalizeReconstructedStream(fullStreamData)
+        if store.active?.add(frame) == .progress {
+            statusMessage = "수신 중: \(receivedCount) / \(totalChunks) (\(Int(progress * 100))%)"
+            onFeedback?(.progress)
+        }
+        // 완료 여부 검사: 패스프레이즈를 기다리는 동안에는 프레임마다 다시 시도하지 않음
+        if store.active?.isComplete == true, !needsPassphrase {
+            finalizeIfReady()
+        }
     }
 
-    private func finalizeReconstructedStream(_ fullStreamData: Data) {
-        guard let startTime = transferStartTime, finalizeTask == nil else { return }
-        let duration = max(0.1, Date().timeIntervalSince(startTime))
-
+    private func finalize(_ session: TransferSession, stream: Data) {
         let finalizer = ReceivedStreamFinalizer(
-            stream: fullStreamData,
-            sha256Prefix: sha256Prefix,
-            flags: activeFlags,
-            protocolVersion: activeProtocolVersion,
-            originalSize: originalSize,
+            stream: stream,
+            sha256Prefix: session.identity.sha256,
+            flags: session.flags,
+            protocolVersion: session.identity.protocolVersion,
+            originalSize: session.identity.originalSize,
             passphrase: decryptionPassphrase,
-            context: activeFileID ?? ""
+            context: session.identity.fileID
         )
         if finalizer.needsDecryption && finalizer.passphrase.isEmpty {
-            errorMessage = "암호화된 전송입니다. 복호화 패스프레이즈가 필요합니다."
-            statusMessage = "복호화 패스프레이즈 필요"
+            askForPassphrase()
             return
         }
 
+        needsPassphrase = false
         isDecrypting = finalizer.needsDecryption
         statusMessage = finalizer.needsDecryption ? "복호화 중…" : "데이터 검증 및 압축 해제 중…"
         finalizeGeneration += 1
         let generation = finalizeGeneration
-        let fileID = activeFileID ?? UUID().uuidString
-        let name = fileName
+        let duration = max(0.1, Date().timeIntervalSince(session.startedAt))
 
         // PBKDF2 (약 0.2초)와 압축 해제는 백그라운드에서, 결과는 메인 액터에서 반영
         finalizeTask = Task { [weak self] in
@@ -329,42 +257,54 @@ public final class ReceiverViewModel {
             guard let self, !Task.isCancelled, generation == self.finalizeGeneration else { return }
             self.finalizeTask = nil
             self.isDecrypting = false
-            self.publishFinalizeResult(result, fileID: fileID, name: name, duration: duration)
+            self.publishFinalizeResult(result, session: session, duration: duration)
         }
+    }
+
+    private func askForPassphrase() {
+        needsPassphrase = true
+        errorMessage = "암호화된 전송입니다. 복호화 패스프레이즈가 필요합니다."
+        statusMessage = "복호화 패스프레이즈 필요"
     }
 
     private func publishFinalizeResult(
         _ result: Result<Data, ReceivedStreamFinalizer.Failure>,
-        fileID: String, name: String, duration: TimeInterval
+        session: TransferSession, duration: TimeInterval
     ) {
         switch result {
         case .failure(.checksumMismatch):
-            errorMessage = "데이터 체크섬 불일치 (전송 오류)"
+            // The checksum does not say which frame was wrong, so all of them are read again.
+            store.active?.discardCollected()
+            errorMessage = "체크섬이 일치하지 않아 받은 데이터를 버렸습니다. 처음부터 다시 받는 중입니다."
             statusMessage = "체크섬 검증 실패"
         case .failure(.passphraseRequired):
-            errorMessage = "암호화된 전송입니다. 복호화 패스프레이즈가 필요합니다."
-            statusMessage = "복호화 패스프레이즈 필요"
+            askForPassphrase()
         case .failure(.decryptionFailed):
-            errorMessage = "AES-GCM 복호화 및 인증 실패"
+            needsPassphrase = true
+            errorMessage = "복호화하지 못했습니다. 패스프레이즈가 다르거나 데이터가 변조되었습니다."
             statusMessage = "복호화 실패"
         case .failure(.decompressionFailed):
-            errorMessage = "파일 압축 해제 실패"
+            store.active?.discardCollected()
+            errorMessage = "압축을 풀 수 없거나 크기가 선언과 달라 파일을 버렸습니다."
             statusMessage = "압축 해제 실패"
         case .failure(.cancelled):
             break
         case .success(let finalData):
             let fileInfo = TransferredFileInfo(
-                id: fileID,
-                name: name,
+                id: session.identity.fileID,
+                name: session.fileName,
                 size: finalData.count,
                 data: finalData,
                 transferDuration: duration
             )
+            store.active?.isFinished = true
+            finishedIdentity = session.identity
             completedFile = fileInfo
             showCompletionSheet = true
             isReceiving = false
+            errorMessage = nil
             statusMessage = "전송 완료! (\(fileInfo.formattedSize), \(String(format: "%.1f", duration))초)"
-            triggerSuccessFeedback()
+            onFeedback?(.completed)
         }
     }
 
@@ -379,17 +319,12 @@ public final class ReceiverViewModel {
         statusMessage = "복호화 취소됨"
     }
 
-    /// Starts finalizing again if every chunk is in but no result was published,
-    /// e.g. after `cancelPendingWork()` or after a failed decrypt.
+    /// Finishes the transfer if every chunk is in but no result was published: after the last chunk, after
+    /// `cancelPendingWork()`, or with a corrected `decryptionPassphrase`. Nothing has to be scanned again.
     public func finalizeIfReady() {
-        guard isReceiving, completedFile == nil, finalizeTask == nil else { return }
-        if let decoder = fountainDecoder {
-            if let stream = decoder.reconstructedStream() {
-                finalizeReconstructedStream(stream)
-            }
-        } else if totalChunks > 0 && receivedChunks.count == totalChunks {
-            assembleAndFinalize()
-        }
+        guard isReceiving, completedFile == nil, finalizeTask == nil,
+              let session = store.active, let stream = session.stream() else { return }
+        finalize(session, stream: stream)
     }
 
     /// Waits for the in-flight finalize work, if any (for tests and callers that
@@ -398,21 +333,19 @@ public final class ReceiverViewModel {
         await finalizeTask?.value
     }
 
+    /// Forgets the current transfer. After a finished one its frames stay ignored, because the sender is
+    /// probably still playing; a second reset allows receiving it again.
     public func reset() {
         cancelPendingWork()
-        activeFileID = nil
-        fileName = ""
-        originalSize = 0
-        sha256Prefix = ""
-        totalChunks = 0
-        activeFlags = [.zlibCompressed]
-        activeProtocolVersion = 1
-        fountainDecoder = nil
-        receivedChunks.removeAll()
-        receivedIndices.removeAll()
+        if completedFile == nil { finishedIdentity = nil }
+        store.removeAll()
         isReceiving = false
-        transferStartTime = nil
+        isIgnoringFinishedTransfer = false
+        needsPassphrase = false
+        decryptionPassphrase = ""
         completedFile = nil
+        showCompletionSheet = false
+        scannedText = nil
         errorMessage = nil
         #if os(macOS)
         statusMessage = "카메라를 아이폰 화면의 QR 코드에 비춰주세요"
@@ -427,28 +360,5 @@ public final class ReceiverViewModel {
         // 최근 1초 내 타임스탬프만 유지
         scanTimestamps = scanTimestamps.filter { now.timeIntervalSince($0) <= 1.0 }
         scanRateFPS = Double(scanTimestamps.count)
-    }
-
-    private func triggerLightHaptic() {
-        #if os(iOS)
-        let impact = UIImpactFeedbackGenerator(style: .light)
-        impact.impactOccurred()
-        #endif
-    }
-
-    private func triggerMediumHaptic() {
-        #if os(iOS)
-        let impact = UIImpactFeedbackGenerator(style: .medium)
-        impact.impactOccurred()
-        #endif
-    }
-
-    private func triggerSuccessFeedback() {
-        #if os(iOS)
-        let generator = UINotificationFeedbackGenerator()
-        generator.notificationOccurred(.success)
-        #elseif os(macOS)
-        NSSound.beep()
-        #endif
     }
 }

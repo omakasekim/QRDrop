@@ -106,10 +106,12 @@ public nonisolated struct FountainDroplet: Sendable, Equatable {
               blockSize <= maxBlockSize,
               let streamLength = Int(parts[5]),
               streamLength >= 0,
-              streamLength <= sourceBlocks * blockSize,
+              // Exactly the number of blocks the stream needs: anything else is not from a real sender.
+              sourceBlocks == max(1, (streamLength + blockSize - 1) / blockSize),
               let originalSize = Int(parts[6]),
               originalSize >= 0,
               originalSize <= maxOriginalSize,
+              streamLength <= TransferPacket.maxStreamLength(forOriginalSize: originalSize),
               let flagsRaw = UInt8(parts[7]),
               let fileNameData = Data(base64Encoded: parts[8]),
               fileNameData.count <= 1024,
@@ -165,6 +167,7 @@ public nonisolated struct FountainEncoder: Sendable {
         blockSize: Int = 450,
         passphrase: String? = nil
     ) throws {
+        try TransferEncodingError.check(dataCount: rawFileData.count, fileID: fileID, passphrase: passphrase)
         let effectiveBlockSize = max(16, min(blockSize, FountainDroplet.maxBlockSize))
         let (compressed, isCompressed) = DataCompressor.compressWithFlag(rawFileData)
         var packetFlags: PacketFlags = [.fountainCoded]
@@ -185,6 +188,9 @@ public nonisolated struct FountainEncoder: Sendable {
         }
 
         let k = max(1, Int(ceil(Double(max(1, streamData.count)) / Double(effectiveBlockSize))))
+        guard k <= FountainDroplet.maxSourceBlocks else {
+            throw TransferEncodingError.tooManyFrames(limit: FountainDroplet.maxSourceBlocks)
+        }
         var slicedBlocks: [[UInt8]] = []
         slicedBlocks.reserveCapacity(k)
 
@@ -224,7 +230,7 @@ public nonisolated struct FountainEncoder: Sendable {
             return [Int(seed)]
         }
 
-        var rng = SplitMix64(seed: UInt64(seed) ^ (UInt64(sourceBlocks) &<< 32) ^ 0xA5A5_5A5A_F0F0_0F0F)
+        var rng = generator(seed: seed, sourceBlocks: sourceBlocks)
         let bucket = Int(rng.next() % 100)
         let rawDegree: Int
         if bucket < 12 {
@@ -250,14 +256,24 @@ public nonisolated struct FountainEncoder: Sendable {
         return chosen.sorted()
     }
 
+    private static func generator(seed: UInt32, sourceBlocks: Int) -> SplitMix64 {
+        SplitMix64(seed: UInt64(seed) ^ (UInt64(sourceBlocks) &<< 32) ^ 0xA5A5_5A5A_F0F0_0F0F)
+    }
+
+    /// True if the droplet for `seed` combines half of all blocks, without listing them.
+    static func isDense(seed: UInt32, sourceBlocks: Int) -> Bool {
+        guard Int(seed) >= sourceBlocks else { return false }
+        var rng = generator(seed: seed, sourceBlocks: sourceBlocks)
+        return (85..<95).contains(rng.next() % 100)
+    }
+
     /// Generates a single encoded fountain droplet for `seed`.
     public func makeDroplet(seed: UInt32) -> FountainDroplet {
         let indices = Self.selectedIndices(forSeed: seed, sourceBlocks: sourceBlocks)
         var xorBuffer = [UInt8](repeating: 0, count: blockSize)
         for idx in indices {
-            let block = blocks[idx]
-            for byteIndex in 0..<blockSize {
-                xorBuffer[byteIndex] ^= block[byteIndex]
+            xorBuffer.withUnsafeMutableBytes { target in
+                blocks[idx].withUnsafeBytes { xorWords(target, $0) }
             }
         }
 
@@ -284,7 +300,24 @@ public nonisolated struct FountainEncoder: Sendable {
     }
 }
 
-/// Incremental Gauss-Jordan + Peeling decoder over GF(2) for Luby Transform fountain droplets.
+/// XORs `source` into `target` (same length), eight bytes at a time.
+private nonisolated func xorWords(_ target: UnsafeMutableRawBufferPointer, _ source: UnsafeRawBufferPointer) {
+    let count = min(target.count, source.count)
+    var offset = 0
+    while offset + 8 <= count {
+        let value = target.loadUnaligned(fromByteOffset: offset, as: UInt64.self)
+            ^ source.loadUnaligned(fromByteOffset: offset, as: UInt64.self)
+        target.storeBytes(of: value, toByteOffset: offset, as: UInt64.self)
+        offset += 8
+    }
+    while offset < count {
+        target[offset] ^= source[offset]
+        offset += 1
+    }
+}
+
+/// Incremental Gauss-Jordan decoder over GF(2) for Luby Transform fountain droplets.
+/// Rows are bit sets, so a dense droplet costs microseconds even with 2,048 blocks.
 public nonisolated struct FountainDecoder: Sendable {
     public let fileID: String
     public let sourceBlocks: Int
@@ -293,12 +326,25 @@ public nonisolated struct FountainDecoder: Sendable {
     public let originalSize: Int
     public let sha256Hex: String
 
-    private struct EquationRow: Sendable {
-        var indices: Set<Int>
+    private struct Row: Sendable {
+        var bits: [UInt64]
         var payload: [UInt8]
+
+        func contains(_ column: Int) -> Bool {
+            bits[column >> 6] & (1 << UInt64(column & 63)) != 0
+        }
+
+        mutating func add(_ other: Row) {
+            bits.withUnsafeMutableBytes { target in other.bits.withUnsafeBytes { xorWords(target, $0) } }
+            payload.withUnsafeMutableBytes { target in other.payload.withUnsafeBytes { xorWords(target, $0) } }
+        }
     }
 
-    private var pivots: [Int: EquationRow] = [:]
+    /// `pivots[c]` is the row solved for block `c`; it contains no other pivot column.
+    private var pivots: [Row?]
+
+    /// Number of linearly independent droplets collected so far (`0...sourceBlocks`).
+    public private(set) var rank = 0
 
     public init(
         fileID: String,
@@ -314,21 +360,33 @@ public nonisolated struct FountainDecoder: Sendable {
         self.streamLength = streamLength
         self.originalSize = originalSize
         self.sha256Hex = sha256Hex.lowercased()
+        self.pivots = Array(repeating: nil, count: sourceBlocks)
     }
 
-    /// Number of linearly independent droplets collected so far (`0...sourceBlocks`).
-    public var rank: Int {
-        pivots.count
+    init(for droplet: FountainDroplet) {
+        self.init(
+            fileID: droplet.fileID, sourceBlocks: droplet.sourceBlocks, blockSize: droplet.blockSize,
+            streamLength: droplet.streamLength, originalSize: droplet.originalSize, sha256Hex: droplet.sha256Hex)
+    }
+
+    /// The same decoder with nothing collected.
+    func emptied() -> FountainDecoder {
+        FountainDecoder(
+            fileID: fileID, sourceBlocks: sourceBlocks, blockSize: blockSize,
+            streamLength: streamLength, originalSize: originalSize, sha256Hex: sha256Hex)
     }
 
     /// Number of individual source blocks already isolated to degree 1.
     public var solvedBlockCount: Int {
-        pivots.values.filter { $0.indices.count == 1 }.count
+        pivots.reduce(0) { count, row in
+            guard let row else { return count }
+            return count + (row.bits.reduce(0) { $0 + $1.nonzeroBitCount } == 1 ? 1 : 0)
+        }
     }
 
     /// True once `rank == sourceBlocks` (all source blocks are solved).
     public var isComplete: Bool {
-        pivots.count == sourceBlocks
+        rank == sourceBlocks
     }
 
     /// Ingests a fountain droplet and performs incremental Gauss-Jordan reduction over GF(2).
@@ -350,40 +408,24 @@ public nonisolated struct FountainDecoder: Sendable {
         }
 
         let selected = FountainEncoder.selectedIndices(forSeed: droplet.seed, sourceBlocks: sourceBlocks)
-        var rowIndices = Set(selected)
-        var rowPayload = [UInt8](droplet.payloadData)
-
-        // Forward elimination against existing pivot columns
-        while let minCol = rowIndices.min() {
-            if let existingPivot = pivots[minCol] {
-                rowIndices.formSymmetricDifference(existingPivot.indices)
-                xorBytes(&rowPayload, with: existingPivot.payload)
-            } else {
-                // Eliminate any higher columns in rowIndices that already have pivots
-                let otherCols = rowIndices.filter { $0 != minCol }.sorted()
-                for col in otherCols {
-                    if let otherPivot = pivots[col] {
-                        rowIndices.formSymmetricDifference(otherPivot.indices)
-                        xorBytes(&rowPayload, with: otherPivot.payload)
-                    }
-                }
-
-                let newPivotRow = EquationRow(indices: rowIndices, payload: rowPayload)
-                pivots[minCol] = newPivotRow
-
-                // Back-substitution into existing pivots that reference minCol
-                let existingKeys = Array(pivots.keys)
-                for key in existingKeys where key != minCol {
-                    if var existing = pivots[key], existing.indices.contains(minCol) {
-                        existing.indices.formSymmetricDifference(newPivotRow.indices)
-                        xorBytes(&existing.payload, with: newPivotRow.payload)
-                        pivots[key] = existing
-                    }
-                }
-                break
-            }
+        var row = Row(bits: Array(repeating: 0, count: (sourceBlocks + 63) / 64), payload: [UInt8](droplet.payloadData))
+        for column in selected {
+            row.bits[column >> 6] |= 1 << UInt64(column & 63)
         }
 
+        // A pivot row holds no other pivot column, so one pass removes every solved column.
+        for column in selected {
+            if let pivot = pivots[column] { row.add(pivot) }
+        }
+        guard let word = row.bits.firstIndex(where: { $0 != 0 }) else {
+            return true
+        }
+        let column = word * 64 + row.bits[word].trailingZeroBitCount
+        for index in pivots.indices where pivots[index]?.contains(column) == true {
+            pivots[index]?.add(row)
+        }
+        pivots[column] = row
+        rank += 1
         return true
     }
 
@@ -392,21 +434,9 @@ public nonisolated struct FountainDecoder: Sendable {
         guard isComplete else { return nil }
         var output = Data()
         output.reserveCapacity(sourceBlocks * blockSize)
-        for blockIndex in 0..<sourceBlocks {
-            guard let pivot = pivots[blockIndex], pivot.indices.count == 1, pivot.indices.contains(blockIndex) else {
-                return nil
-            }
-            output.append(contentsOf: pivot.payload)
+        for case let row? in pivots {
+            output.append(contentsOf: row.payload)
         }
-        if output.count > streamLength {
-            return output.prefix(streamLength)
-        }
-        return output
-    }
-
-    private func xorBytes(_ target: inout [UInt8], with source: [UInt8]) {
-        for i in 0..<target.count {
-            target[i] ^= source[i]
-        }
+        return output.count > streamLength ? Data(output.prefix(streamLength)) : output
     }
 }

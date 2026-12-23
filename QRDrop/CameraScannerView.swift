@@ -7,7 +7,10 @@ public struct CameraScannerView: View {
     public let onCodeScanned: (String) -> Void
     
     @State private var cameraPermission: AVAuthorizationStatus = .notDetermined
-    @State private var isCameraReady: Bool = false
+    @State private var cameraError: String?
+    @Environment(\.scenePhase) private var scenePhase
+    
+    @Environment(\.openURL) private var openURL
     
     public init(onCodeScanned: @escaping (String) -> Void) {
         self.onCodeScanned = onCodeScanned
@@ -19,11 +22,21 @@ public struct CameraScannerView: View {
             
             switch cameraPermission {
             case .authorized:
-                PlatformCameraPreview(onCodeScanned: onCodeScanned)
-                    .ignoresSafeArea()
+                PlatformCameraPreview(onCodeScanned: onCodeScanned) { message in
+                    Task { @MainActor in cameraError = message }
+                }
+                .ignoresSafeArea()
                 
-                // 스캐너 가이드라인 오버레이
-                ScannerOverlayView()
+                if let cameraError {
+                    Text(cameraError)
+                        .font(.headline)
+                        .foregroundStyle(.white)
+                        .multilineTextAlignment(.center)
+                        .padding(32)
+                } else {
+                    // 스캐너 가이드라인 오버레이
+                    ScannerOverlayView()
+                }
                 
             case .notDetermined:
                 VStack(spacing: 16) {
@@ -32,9 +45,6 @@ public struct CameraScannerView: View {
                     Text("카메라 권한 확인 중...")
                         .foregroundStyle(.white)
                         .font(.subheadline)
-                }
-                .onAppear {
-                    checkAndRequestPermission()
                 }
                 
             case .denied, .restricted:
@@ -45,11 +55,17 @@ public struct CameraScannerView: View {
                     Text("카메라 접근 권한이 필요합니다")
                         .font(.headline)
                         .foregroundStyle(.white)
-                    Text("QR 코드를 스캔하기 위해 설정 앱에서 카메라 권한을 허용해주세요.")
+                    Text(cameraPermission == .restricted
+                         ? "이 기기에서는 카메라 사용이 제한되어 있습니다(스크린 타임 또는 관리 프로필). 받기에는 카메라가 필요하지만 보내기는 그대로 쓸 수 있습니다."
+                         : "받기에는 카메라가 필요합니다. 설정에서 QRDrop의 카메라 접근을 허용해주세요. 보내기는 권한 없이도 쓸 수 있습니다.")
                         .font(.subheadline)
                         .foregroundStyle(.white.opacity(0.8))
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 32)
+                    if cameraPermission == .denied, let settingsURL {
+                        Button("설정 열기") { openURL(settingsURL) }
+                            .buttonStyle(.borderedProminent)
+                    }
                 }
                 .padding()
                 
@@ -60,6 +76,20 @@ public struct CameraScannerView: View {
         .onAppear {
             checkAndRequestPermission()
         }
+        .onChange(of: scenePhase) { _, phase in
+            // 설정에서 권한을 바꾸고 돌아온 경우
+            if phase == .active, cameraPermission != .notDetermined {
+                cameraPermission = AVCaptureDevice.authorizationStatus(for: .video)
+            }
+        }
+    }
+    
+    private var settingsURL: URL? {
+        #if os(iOS)
+        return URL(string: UIApplication.openSettingsURLString)
+        #else
+        return URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera")
+        #endif
     }
     
     private func checkAndRequestPermission() {
@@ -174,10 +204,12 @@ struct CornerGuide: Shape {
 #if os(iOS)
 struct PlatformCameraPreview: UIViewControllerRepresentable {
     let onCodeScanned: (String) -> Void
+    let onFailure: (String) -> Void
     
     func makeUIViewController(context: Context) -> CameraViewController {
         let vc = CameraViewController()
         vc.onCodeScanned = onCodeScanned
+        vc.onFailure = onFailure
         return vc
     }
     
@@ -186,6 +218,7 @@ struct PlatformCameraPreview: UIViewControllerRepresentable {
 
 final class CameraViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
     var onCodeScanned: ((String) -> Void)?
+    var onFailure: ((String) -> Void)?
     
     private let captureSession = AVCaptureSession()
     private var previewLayer: AVCaptureVideoPreviewLayer?
@@ -225,6 +258,7 @@ final class CameraViewController: UIViewController, AVCaptureMetadataOutputObjec
               let videoInput = try? AVCaptureDeviceInput(device: videoCaptureDevice),
               captureSession.canAddInput(videoInput) else {
             captureSession.commitConfiguration()
+            onFailure?("사용할 수 있는 카메라가 없습니다. 카메라를 연결하거나 다른 앱에서 쓰고 있지 않은지 확인하세요.")
             return
         }
         
@@ -268,19 +302,26 @@ final class CameraViewController: UIViewController, AVCaptureMetadataOutputObjec
 
 struct PlatformCameraPreview: NSViewRepresentable {
     let onCodeScanned: (String) -> Void
+    let onFailure: (String) -> Void
     
     func makeNSView(context: Context) -> MacCameraContainerView {
         let view = MacCameraContainerView()
         view.onCodeScanned = onCodeScanned
+        view.onFailure = onFailure
         view.setupCaptureSession()
         return view
     }
     
     func updateNSView(_ nsView: MacCameraContainerView, context: Context) {}
+    
+    static func dismantleNSView(_ nsView: MacCameraContainerView, coordinator: ()) {
+        nsView.stop()
+    }
 }
 
 final class MacCameraContainerView: NSView, AVCaptureVideoDataOutputSampleBufferDelegate {
     var onCodeScanned: ((String) -> Void)?
+    var onFailure: ((String) -> Void)?
     
     private let captureSession = AVCaptureSession()
     private var previewLayer: AVCaptureVideoPreviewLayer?
@@ -307,7 +348,7 @@ final class MacCameraContainerView: NSView, AVCaptureVideoDataOutputSampleBuffer
         captureSession.sessionPreset = .high
         
         let discovery = AVCaptureDevice.DiscoverySession(
-            deviceTypes: [.builtInWideAngleCamera, .externalUnknown],
+            deviceTypes: [.builtInWideAngleCamera, .external],
             mediaType: .video,
             position: .unspecified
         )
@@ -317,6 +358,7 @@ final class MacCameraContainerView: NSView, AVCaptureVideoDataOutputSampleBuffer
               let input = try? AVCaptureDeviceInput(device: validDevice),
               captureSession.canAddInput(input) else {
             captureSession.commitConfiguration()
+            onFailure?("사용할 수 있는 카메라가 없습니다. 카메라를 연결하거나 다른 앱에서 쓰고 있지 않은지 확인하세요.")
             return
         }
         
@@ -366,6 +408,14 @@ final class MacCameraContainerView: NSView, AVCaptureVideoDataOutputSampleBuffer
         
         let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
         try? handler.perform([request])
+    }
+    
+    /// Turns the camera off as soon as the view goes away.
+    func stop() {
+        videoOutput.setSampleBufferDelegate(nil, queue: nil)
+        onCodeScanned = nil
+        let session = captureSession
+        DispatchQueue.global(qos: .userInitiated).async { session.stopRunning() }
     }
     
     deinit {

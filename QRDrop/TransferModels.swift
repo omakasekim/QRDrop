@@ -111,8 +111,11 @@ public nonisolated struct TransferPacket: Sendable, Equatable {
         let components = normalizedSeparators.split(separator: "/").map(String.init)
         let candidate = components.last(where: { !$0.isEmpty && $0 != "." && $0 != ".." }) ?? ""
 
+        // Control characters, and the invisible marks that can make "fdp.exe" read as "exe.pdf".
         let filteredScalars = candidate.unicodeScalars.filter { scalar in
-            scalar.value >= 0x20 && scalar.value != 0x7F
+            scalar.properties.generalCategory != .control
+                && !scalar.properties.isBidiControl
+                && !["\u{200B}", "\u{2028}", "\u{2029}", "\u{FEFF}"].contains(scalar)
         }
         var cleaned = String(String.UnicodeScalarView(filteredScalars))
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -122,13 +125,39 @@ public nonisolated struct TransferPacket: Sendable, Equatable {
         }
         cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        if cleaned.isEmpty || cleaned == "." || cleaned == ".." {
+        if cleaned.isEmpty {
             return "transfer.bin"
         }
-        if cleaned.utf8.count > 255 {
-            return String(cleaned.prefix(128))
+        return shortened(cleaned)
+    }
+
+    /// Longest file name, in UTF-8 bytes, that common file systems accept.
+    public static let maxFileNameBytes = 255
+
+    /// Cuts a name to `maxFileNameBytes` at a character boundary and keeps a normal extension.
+    private static func shortened(_ name: String) -> String {
+        guard name.utf8.count > maxFileNameBytes else { return name }
+        var stem = Substring(name)
+        var suffix = ""
+        if let dot = name.lastIndex(of: "."), name[dot...].utf8.count <= 32 {
+            stem = name[..<dot]
+            suffix = String(name[dot...])
         }
-        return cleaned
+        var kept = ""
+        var bytes = suffix.utf8.count
+        for character in stem {
+            bytes += character.utf8.count
+            guard bytes <= maxFileNameBytes else { break }
+            kept.append(character)
+        }
+        kept = kept.trimmingCharacters(in: .whitespacesAndNewlines)
+        return kept.isEmpty ? "transfer" + (suffix.isEmpty ? ".bin" : suffix) : kept + suffix
+    }
+
+    /// Longest stream an honest sender produces: the data is only compressed when that makes it smaller,
+    /// and an encryption envelope adds at most 53 bytes.
+    public static func maxStreamLength(forOriginalSize size: Int) -> Int {
+        size + 64
     }
 
     /// Validates a session/file identifier string.
@@ -208,7 +237,8 @@ public nonisolated struct TransferPacket: Sendable, Equatable {
                 return nil
             }
 
-            if originalSize > 0 && payloadData.isEmpty {
+            // Every chunk carries at least one byte, so more chunks than bytes can never complete.
+            if (originalSize > 0 && payloadData.isEmpty) || totalChunks > maxStreamLength(forOriginalSize: originalSize) {
                 return nil
             }
 
@@ -252,7 +282,8 @@ public nonisolated struct TransferPacket: Sendable, Equatable {
                 return nil
             }
 
-            if originalSize > 0 && payloadData.isEmpty {
+            // Every chunk carries at least one byte, so more chunks than bytes can never complete.
+            if (originalSize > 0 && payloadData.isEmpty) || totalChunks > maxStreamLength(forOriginalSize: originalSize) {
                 return nil
             }
 
@@ -330,24 +361,22 @@ public nonisolated enum DataCompressor {
             guard data.count == expectedSize else { return nil }
             return data
         }
+        // QRF1 has no "compressed" flag. Every sender since v0.1 compresses only when the result is
+        // strictly smaller, so a stream as long as the file is the file itself. Inflating it anyway
+        // returned wrong bytes for files that happen to be valid DEFLATE.
+        if data.count == expectedSize {
+            return data
+        }
         if expectedSize == 0 {
-            return data.isEmpty ? Data() : nil
+            return nil
         }
         switch inflateRawDeflate(data, outputLimit: expectedSize) {
         case .success(let decompressed):
             return decompressed.count == expectedSize ? decompressed : nil
-        case .exceedsLimit:
-            // Stop as soon as output passes the declared size instead of inflating a
-            // decompression bomb into memory first.
+        case .exceedsLimit, .invalidStream:
+            // Output stops at the declared size instead of inflating a decompression bomb into memory.
             return nil
-        case .invalidStream:
-            break
         }
-        // QRF1 하위 호환: 압축 이득이 없어 원본이 그대로 전송된 경우 expectedSize와 일치하면 허용
-        if data.count == expectedSize {
-            return data
-        }
-        return nil
     }
 
     private enum InflateOutcome {
@@ -441,6 +470,17 @@ public nonisolated struct TransferredFileInfo: Identifiable, Sendable, Equatable
     public var formattedSize: String {
         ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)
     }
+
+    /// The beginning of a UTF-8 text file, or `nil` for other data. A view never lays out megabytes of text.
+    public func textPreview(maxBytes: Int = 4_096) -> String? {
+        guard !data.isEmpty else { return nil }
+        if data.count <= maxBytes { return String(data: data, encoding: .utf8) }
+        // The cut may split one character: up to three bytes of it may be left over.
+        for extra in 0..<4 {
+            if let text = String(data: data.prefix(maxBytes - extra), encoding: .utf8) { return text + "\n…" }
+        }
+        return nil
+    }
 }
 
 /// Reassembly errors emitted by `TransferSessionAssembler`.
@@ -454,6 +494,32 @@ public nonisolated enum TransferReassemblyError: Error, Equatable, Sendable {
     case decompressionFailed
 }
 
+/// Reasons a sender refuses to start, instead of showing frames no receiver can use.
+public nonisolated enum TransferEncodingError: Error, Equatable, Sendable, CustomStringConvertible {
+    case fileTooLarge(limit: Int)
+    case tooManyFrames(limit: Int)
+    case invalidFileID
+    case emptyPassphrase
+
+    public var description: String {
+        switch self {
+        case .fileTooLarge(let limit): return "the file is larger than the \(limit / 1_048_576) MiB a receiver accepts"
+        case .tooManyFrames(let limit): return "this chunk size needs more than \(limit) frames; use a larger one"
+        case .invalidFileID: return "the file ID must be 1 to 64 letters, digits, '-' or '_'"
+        case .emptyPassphrase: return "the passphrase is empty; nothing would be encrypted"
+        }
+    }
+
+    /// Checks shared by every encoder.
+    static func check(dataCount: Int, fileID: String, passphrase: String?) throws {
+        guard dataCount <= TransferPacket.defaultMaxOriginalSize else {
+            throw TransferEncodingError.fileTooLarge(limit: TransferPacket.defaultMaxOriginalSize)
+        }
+        guard TransferPacket.isValidFileID(fileID) else { throw TransferEncodingError.invalidFileID }
+        guard passphrase?.isEmpty != true else { throw TransferEncodingError.emptyPassphrase }
+    }
+}
+
 /// Result of feeding a scanned QR frame into `TransferSessionAssembler`.
 public nonisolated enum FrameIngestResult: Sendable, Equatable {
     case duplicate
@@ -462,37 +528,26 @@ public nonisolated enum FrameIngestResult: Sendable, Equatable {
 }
 
 /// Standalone out-of-order reassembly engine supporting QRF1, QRF2, and QRFF fountain frames.
+/// Frames of several transfers may arrive mixed; each is collected separately.
 public nonisolated struct TransferSessionAssembler: Sendable {
-    public private(set) var activeFileID: String?
-    public private(set) var fileName: String = ""
-    public private(set) var originalSize: Int = 0
-    public private(set) var expectedSHA256: String = ""
-    public private(set) var totalChunks: Int = 0
-    public private(set) var flags: PacketFlags = [.zlibCompressed]
-    public private(set) var protocolVersion: Int = 1
-    public private(set) var receivedChunks: [Int: Data] = [:]
-    public private(set) var fountainDecoder: FountainDecoder?
+    private var store = TransferSessionStore()
 
     public init() {}
 
     public mutating func reset() {
-        activeFileID = nil
-        fileName = ""
-        originalSize = 0
-        expectedSHA256 = ""
-        totalChunks = 0
-        flags = [.zlibCompressed]
-        protocolVersion = 1
-        receivedChunks.removeAll()
-        fountainDecoder = nil
+        store.removeAll()
     }
 
-    public var receivedCount: Int {
-        if let decoder = fountainDecoder {
-            return decoder.rank
-        }
-        return receivedChunks.count
-    }
+    public var activeFileID: String? { store.active?.identity.fileID }
+    public var fileName: String { store.active?.fileName ?? "" }
+    public var originalSize: Int { store.active?.identity.originalSize ?? 0 }
+    public var expectedSHA256: String { store.active?.identity.sha256 ?? "" }
+    public var totalChunks: Int { store.active?.identity.totalChunks ?? 0 }
+    public var flags: PacketFlags { store.active?.flags ?? [.zlibCompressed] }
+    public var protocolVersion: Int { store.active?.identity.protocolVersion ?? 1 }
+    public var receivedChunks: [Int: Data] { store.active?.chunks ?? [:] }
+    public var fountainDecoder: FountainDecoder? { store.active?.decoder }
+    public var receivedCount: Int { store.active?.receivedCount ?? 0 }
 
     public var progress: Double {
         guard totalChunks > 0 else { return 0 }
@@ -500,8 +555,8 @@ public nonisolated struct TransferSessionAssembler: Sendable {
     }
 
     public var missingIndices: [Int] {
-        guard totalChunks > 0, fountainDecoder == nil else { return [] }
-        return (0..<totalChunks).filter { receivedChunks[$0] == nil }
+        guard let session = store.active, session.decoder == nil else { return [] }
+        return (0..<session.identity.totalChunks).filter { session.chunks[$0] == nil }
     }
 
     /// Builds a sequence of QRF1 or QRF2 packets from raw file data.
@@ -513,6 +568,7 @@ public nonisolated struct TransferSessionAssembler: Sendable {
         protocolVersion: Int = 2,
         passphrase: String? = nil
     ) throws -> [TransferPacket] {
+        try TransferEncodingError.check(dataCount: data.count, fileID: fileID, passphrase: passphrase)
         let effectiveChunkSize = max(16, min(chunkSize, TransferPacket.defaultMaxChunkBytes))
         let (compressedPayload, isCompressed) = DataCompressor.compressWithFlag(data)
         var flags: PacketFlags = isCompressed ? [.zlibCompressed] : []
@@ -534,6 +590,9 @@ public nonisolated struct TransferSessionAssembler: Sendable {
             : DataCompressor.sha256Prefix(for: framedData)
 
         let totalChunks = max(1, Int(ceil(Double(max(1, framedData.count)) / Double(effectiveChunkSize))))
+        guard totalChunks <= TransferPacket.defaultMaxTotalChunks else {
+            throw TransferEncodingError.tooManyFrames(limit: TransferPacket.defaultMaxTotalChunks)
+        }
         var packets: [TransferPacket] = []
         packets.reserveCapacity(totalChunks)
 
@@ -565,17 +624,10 @@ public nonisolated struct TransferSessionAssembler: Sendable {
         passphrase: String? = nil,
         elapsedDuration: TimeInterval = 0.1
     ) throws -> FrameIngestResult {
-        if frameText.hasPrefix(FountainDroplet.magicHeader + "|") {
-            guard let droplet = FountainDroplet.deserialize(from: frameText) else {
-                throw TransferReassemblyError.invalidFrame
-            }
-            return try ingestFountainDroplet(droplet, passphrase: passphrase, elapsedDuration: elapsedDuration)
-        }
-
-        guard let packet = TransferPacket.deserialize(from: frameText) else {
+        guard let frame = TransferFrame(frameText) else {
             throw TransferReassemblyError.invalidFrame
         }
-        return try ingestPacket(packet, passphrase: passphrase, elapsedDuration: elapsedDuration)
+        return try ingest(frame, passphrase: passphrase, elapsedDuration: elapsedDuration)
     }
 
     public mutating func ingestPacket(
@@ -583,52 +635,7 @@ public nonisolated struct TransferSessionAssembler: Sendable {
         passphrase: String? = nil,
         elapsedDuration: TimeInterval = 0.1
     ) throws -> FrameIngestResult {
-        if activeFileID != packet.fileID || fountainDecoder != nil {
-            reset()
-            activeFileID = packet.fileID
-            fileName = packet.fileName
-            originalSize = packet.originalSize
-            expectedSHA256 = packet.sha256Prefix
-            totalChunks = packet.totalChunks
-            flags = packet.flags
-            protocolVersion = packet.protocolVersion
-        } else {
-            guard totalChunks == packet.totalChunks,
-                  originalSize == packet.originalSize,
-                  expectedSHA256 == packet.sha256Prefix,
-                  protocolVersion == packet.protocolVersion else {
-                throw TransferReassemblyError.metadataMismatch
-            }
-        }
-
-        if let existing = receivedChunks[packet.chunkIndex] {
-            if existing == packet.payloadData {
-                return .duplicate
-            } else {
-                throw TransferReassemblyError.metadataMismatch
-            }
-        }
-
-        receivedChunks[packet.chunkIndex] = packet.payloadData
-
-        if receivedChunks.count < totalChunks {
-            return .accepted(received: receivedChunks.count, total: totalChunks)
-        }
-
-        var merged = Data()
-        for i in 0..<totalChunks {
-            guard let chunk = receivedChunks[i] else {
-                throw TransferReassemblyError.missingChunk(i)
-            }
-            merged.append(chunk)
-        }
-
-        let fileInfo = try finalizeStream(
-            framedStream: merged,
-            passphrase: passphrase,
-            elapsedDuration: elapsedDuration
-        )
-        return .completed(fileInfo)
+        try ingest(.packet(packet), passphrase: passphrase, elapsedDuration: elapsedDuration)
     }
 
     public mutating func ingestFountainDroplet(
@@ -636,93 +643,54 @@ public nonisolated struct TransferSessionAssembler: Sendable {
         passphrase: String? = nil,
         elapsedDuration: TimeInterval = 0.1
     ) throws -> FrameIngestResult {
-        if activeFileID != droplet.fileID || fountainDecoder == nil {
-            reset()
-            activeFileID = droplet.fileID
-            fileName = droplet.fileName
-            originalSize = droplet.originalSize
-            expectedSHA256 = droplet.sha256Hex
-            totalChunks = droplet.sourceBlocks
-            flags = droplet.flags
-            protocolVersion = 2
-            fountainDecoder = FountainDecoder(
-                fileID: droplet.fileID,
-                sourceBlocks: droplet.sourceBlocks,
-                blockSize: droplet.blockSize,
-                streamLength: droplet.streamLength,
-                originalSize: droplet.originalSize,
-                sha256Hex: droplet.sha256Hex
-            )
-        }
-
-        guard var decoder = fountainDecoder else {
-            throw TransferReassemblyError.invalidFrame
-        }
-
-        let previousRank = decoder.rank
-        let accepted = decoder.ingest(droplet)
-        guard accepted else {
-            throw TransferReassemblyError.metadataMismatch
-        }
-        fountainDecoder = decoder
-
-        if let reconstructedStream = decoder.reconstructedStream() {
-            let fileInfo = try finalizeStream(
-                framedStream: reconstructedStream,
-                passphrase: passphrase,
-                elapsedDuration: elapsedDuration
-            )
-            return .completed(fileInfo)
-        }
-
-        if decoder.rank == previousRank {
-            return .duplicate
-        }
-        return .accepted(received: decoder.rank, total: decoder.sourceBlocks)
+        try ingest(.droplet(droplet), passphrase: passphrase, elapsedDuration: elapsedDuration)
     }
 
-    private func finalizeStream(
-        framedStream: Data,
+    private mutating func ingest(
+        _ frame: TransferFrame,
         passphrase: String?,
         elapsedDuration: TimeInterval
-    ) throws -> TransferredFileInfo {
-        guard DataCompressor.verifySHA256(framedStream, expectedHexOrPrefix: expectedSHA256) else {
+    ) throws -> FrameIngestResult {
+        store.activate(for: frame)
+        guard let added = store.active?.add(frame), added != .conflict else {
+            throw TransferReassemblyError.metadataMismatch
+        }
+        guard let session = store.active, !session.isFinished else { return .duplicate }
+        guard let stream = session.stream() else {
+            return added == .duplicate
+                ? .duplicate
+                : .accepted(received: session.receivedCount, total: session.identity.totalChunks)
+        }
+
+        let result = ReceivedStreamFinalizer(
+            stream: stream,
+            sha256Prefix: session.identity.sha256,
+            flags: session.flags,
+            protocolVersion: session.identity.protocolVersion,
+            originalSize: session.identity.originalSize,
+            passphrase: passphrase ?? "",
+            context: session.identity.fileID
+        ).finalize()
+        switch result {
+        case .success(let data):
+            store.active?.isFinished = true
+            return .completed(TransferredFileInfo(
+                id: session.identity.fileID,
+                name: session.fileName,
+                size: data.count,
+                data: data,
+                transferDuration: max(0.001, elapsedDuration)
+            ))
+        case .failure(.checksumMismatch):
+            store.active?.discardCollected()
             throw TransferReassemblyError.checksumMismatch
-        }
-
-        let decryptedStream: Data
-        if flags.contains(.encryptedAESGCM) {
-            guard let passphrase, !passphrase.isEmpty else {
-                throw TransferReassemblyError.decryptionRequired
-            }
-            do {
-                decryptedStream = try EncryptedPayloadEnvelope.unpackBinary(
-                    packed: framedStream,
-                    passphrase: passphrase,
-                    context: activeFileID ?? ""
-                )
-            } catch {
-                throw TransferReassemblyError.decryptionFailed
-            }
-        } else {
-            decryptedStream = framedStream
-        }
-
-        let isCompressed = protocolVersion == 1 ? true : flags.contains(.zlibCompressed)
-        guard let finalData = DataCompressor.decompressBounded(
-            decryptedStream,
-            isCompressed: isCompressed,
-            expectedSize: originalSize
-        ) else {
+        case .failure(.passphraseRequired):
+            throw TransferReassemblyError.decryptionRequired
+        case .failure(.decryptionFailed), .failure(.cancelled):
+            throw TransferReassemblyError.decryptionFailed
+        case .failure(.decompressionFailed):
+            store.active?.discardCollected()
             throw TransferReassemblyError.decompressionFailed
         }
-
-        return TransferredFileInfo(
-            id: activeFileID ?? UUID().uuidString,
-            name: fileName,
-            size: finalData.count,
-            data: finalData,
-            transferDuration: max(0.001, elapsedDuration)
-        )
     }
 }

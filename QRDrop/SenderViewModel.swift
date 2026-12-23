@@ -20,7 +20,21 @@ public final class SenderViewModel {
         public var id: String { rawValue }
     }
     
-    public var inputMode: InputMode = .text
+    public var inputMode: InputMode = .text {
+        didSet {
+            guard oldValue != inputMode else { return }
+            // Both modes share one QR image: stop the other mode before it draws over this one.
+            switch inputMode {
+            case .text:
+                stopPlayback()
+                handleDirectTextChange()
+            case .file:
+                stopAutoPage()
+                currentQRImage = nil
+                if frameSource != nil { show(framePosition) }
+            }
+        }
+    }
     
     // MARK: - Direct Text Input State
     public var directTextInput: String = "" {
@@ -40,7 +54,7 @@ public final class SenderViewModel {
     public var textPages: [String] = []
     public var currentPageIndex: Int = 0
     public var isTextMode: Bool = true
-    public var isAutoPagePlaying: Bool = true
+    public var isAutoPagePlaying: Bool = false
     public var autoPageInterval: Double = 1.8
     private var autoPageTask: Task<Void, Never>?
     
@@ -49,12 +63,27 @@ public final class SenderViewModel {
     public var isProcessingFile: Bool = false
     public var errorMessage: String?
     
-    // 바이너리 파일 프레임 애니메이션
-    public var packets: [TransferPacket] = []
-    public var serializedStrings: [String] = []
-    public var currentChunkIndex: Int = 0
+    // 파일 프레임 애니메이션: 프레임은 보여주기 직전에 하나씩 만들므로 파일이 커도 메모리가 늘지 않음
+    public private(set) var frameSource: TransferFrameSource?
+    /// Position in the endless frame sequence.
+    public private(set) var framePosition: Int = 0
     public var isPlaying: Bool = false
-    public var preloadedImages: [CGImage] = []
+
+    /// Send photos as a small JPEG instead of the original file. Off: every file is sent unchanged.
+    public var shrinksPhotos: Bool = false {
+        didSet { if oldValue != shrinksPhotos { settingsChanged() } }
+    }
+    /// Encrypts file transfers when not empty.
+    public var passphrase: String = "" {
+        didSet { if oldValue != passphrase { settingsChanged() } }
+    }
+    /// True if the options changed after the file was prepared. Nothing is shown until `prepareAgain()`.
+    public private(set) var needsPreparation: Bool = false
+
+    private var source: (name: String, load: @Sendable () throws -> Data)?
+    private var prepareTask: Task<Void, Never>?
+    private var generation = 0
+
     public var fps: Double = 30.0 {
         didSet {
             if isPlaying {
@@ -62,8 +91,6 @@ public final class SenderViewModel {
             }
         }
     }
-    public var loopCount: Int = 0
-    
     private var playbackTask: Task<Void, Never>?
     
     public init() {
@@ -82,30 +109,47 @@ public final class SenderViewModel {
     // MARK: - Direct Text Handling
     
     public func handleDirectTextChange() {
-        let trimmed = directTextInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
+        let text = directTextInput
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            stopAutoPage()
             currentQRImage = nil
             textPages = []
             return
         }
         
         isTextMode = true
-        selectedFileName = "직접 입력 메모"
-        originalFileSize = trimmed.utf8.count
         
-        let pageSize = 1500
-        var pages: [String] = []
-        var remaining = trimmed[...]
-        while !remaining.isEmpty {
-            let chunk = remaining.prefix(pageSize)
-            pages.append(String(chunk))
-            remaining = remaining.dropFirst(pageSize)
-        }
-        if pages.isEmpty { pages.append(trimmed) }
-        
+        let pages = Self.splitIntoPages(text)
         self.textPages = pages
+        if pages.count < 2 { stopAutoPage() }
         self.currentPageIndex = min(self.currentPageIndex, max(0, pages.count - 1))
         updateTextPageQR()
+    }
+    
+    /// Splits text into pages one QR code can hold. The limit counts UTF-8 bytes: a Korean character takes three.
+    static func splitIntoPages(_ text: String, maxBytes: Int = 1_500) -> [String] {
+        var pages: [String] = []
+        var page = String.UnicodeScalarView()
+        var bytes = 0
+        func add(_ scalars: some Sequence<Unicode.Scalar>, count: Int) {
+            if bytes + count > maxBytes, bytes > 0 {
+                pages.append(String(page))
+                page = String.UnicodeScalarView()
+                bytes = 0
+            }
+            page.append(contentsOf: scalars)
+            bytes += count
+        }
+        for character in text {
+            let count = character.utf8.count
+            if count <= maxBytes {
+                add(character.unicodeScalars, count: count)
+            } else {
+                for scalar in character.unicodeScalars { add(CollectionOfOne(scalar), count: UTF8.width(scalar)) }
+            }
+        }
+        if bytes > 0 { pages.append(String(page)) }
+        return pages
     }
     
     public func pasteFromClipboard() {
@@ -129,138 +173,129 @@ public final class SenderViewModel {
     // MARK: - File Processing
     
     public func processFile(at url: URL) {
-        let isAccessGranted = url.startAccessingSecurityScopedResource()
-        defer {
-            if isAccessGranted {
-                url.stopAccessingSecurityScopedResource()
+        prepare(name: url.lastPathComponent) {
+            let isAccessGranted = url.startAccessingSecurityScopedResource()
+            defer {
+                if isAccessGranted {
+                    url.stopAccessingSecurityScopedResource()
+                }
             }
-        }
-        
-        isProcessingFile = true
-        errorMessage = nil
-        stopPlayback()
-        
-        do {
-            let data = try Data(contentsOf: url)
-            let fileName = url.lastPathComponent
-            prepareFile(name: fileName, data: data)
-        } catch {
-            errorMessage = "파일 읽기 실패: \(error.localizedDescription)"
-            isProcessingFile = false
+            // 큰 파일은 메모리에 읽기 전에 거절
+            if let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+               size > TransferPacket.defaultMaxOriginalSize {
+                throw TransferEncodingError.fileTooLarge(limit: TransferPacket.defaultMaxOriginalSize)
+            }
+            return try Data(contentsOf: url)
         }
     }
     
     public func prepareFile(name: String, data: Data) {
-        isProcessingFile = true
-        errorMessage = nil
+        prepare(name: name) { data }
+    }
+
+    /// Starts over with the current options.
+    public func prepareAgain() {
+        guard let source else { return }
+        prepare(name: source.name, load: source.load)
+    }
+
+    /// Stops sending and forgets the file.
+    public func cancelFile() {
         stopPlayback()
-        
+        generation += 1
+        prepareTask?.cancel()
+        prepareTask = nil
+        source = nil
+        frameSource = nil
+        framePosition = 0
+        needsPreparation = false
+        isProcessingFile = false
+        selectedFileName = nil
+        currentQRImage = nil
+    }
+
+    /// True from choosing a file until it is cancelled or cannot be prepared.
+    public var hasFile: Bool { source != nil }
+
+    /// Waits until the file last chosen is ready or has failed.
+    public func waitForPreparation() async {
+        await prepareTask?.value
+    }
+
+    /// The frames on screen no longer match the options. In particular nothing may keep playing
+    /// unencrypted after a passphrase was typed.
+    private func settingsChanged() {
+        guard source != nil else { return }
+        generation += 1
+        prepareTask?.cancel()
+        stopPlayback()
+        frameSource = nil
+        currentQRImage = nil
+        isProcessingFile = false
+        needsPreparation = true
+    }
+
+    private nonisolated struct Prepared: Sendable {
+        let frames: TransferFrameSource
+        let first: CGImage?
+    }
+
+    private func prepare(name: String, load: @escaping @Sendable () throws -> Data) {
+        cancelFile()
+        stopAutoPage()
+        errorMessage = nil
+        isProcessingFile = true
+        source = (name, load)
         selectedFileName = name
-        originalFileSize = data.count
-        
-        // 모든 파일(PDF, PPT, 사진, 문서, 코드, 압축 등)은 초고속 바이너리 애니메이션 스트림으로 전송
+        originalFileSize = 0
         isTextMode = false
         fileTextContent = nil
         textPages = []
         inputMode = .file
-        
-        // 사진/이미지 파일인 경우 최적화 압축 (해상도 리사이징 및 JPEG 압축)
-        var fileDataToTransfer = data
-        let lowerName = name.lowercased()
-        if lowerName.hasSuffix(".jpg") || lowerName.hasSuffix(".jpeg") || lowerName.hasSuffix(".png") || lowerName.hasSuffix(".heic") {
-            #if canImport(UIKit)
-            if let image = UIImage(data: data) {
-                let maxDimension: CGFloat = 1000
-                var targetSize = image.size
-                if max(targetSize.width, targetSize.height) > maxDimension {
-                    let scale = maxDimension / max(targetSize.width, targetSize.height)
-                    targetSize = CGSize(width: targetSize.width * scale, height: targetSize.height * scale)
-                    let renderer = UIGraphicsImageRenderer(size: targetSize)
-                    let resized = renderer.image { _ in
-                        image.draw(in: CGRect(origin: .zero, size: targetSize))
-                    }
-                    if let compressed = resized.jpegData(compressionQuality: 0.6) {
-                        fileDataToTransfer = compressed
-                    }
-                } else if let compressed = image.jpegData(compressionQuality: 0.65) {
-                    fileDataToTransfer = compressed
-                }
-            }
-            #elseif canImport(AppKit)
-            if let nsImage = NSImage(data: data) {
-                let maxDimension: CGFloat = 1000
-                var targetSize = nsImage.size
-                if max(targetSize.width, targetSize.height) > maxDimension {
-                    let scale = maxDimension / max(targetSize.width, targetSize.height)
-                    targetSize = CGSize(width: targetSize.width * scale, height: targetSize.height * scale)
-                    let newImage = NSImage(size: targetSize)
-                    newImage.lockFocus()
-                    nsImage.draw(in: NSRect(origin: .zero, size: targetSize))
-                    newImage.unlockFocus()
-                    if let tiff = newImage.tiffRepresentation,
-                       let rep = NSBitmapImageRep(data: tiff),
-                       let compressed = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.6]) {
-                        fileDataToTransfer = compressed
-                    }
-                }
-            }
-            #endif
-        }
 
-        Task.detached(priority: .userInitiated) { [weak self, fileDataToTransfer] in
-            guard let self else { return }
-            let originalSize = fileDataToTransfer.count
-            let compressedData = DataCompressor.compress(fileDataToTransfer)
-            let sha256 = DataCompressor.sha256Prefix(for: compressedData)
-            let fileID = UUID().uuidString.prefix(6).lowercased()
-            
-            var generatedPackets: [TransferPacket] = []
-            var generatedStrings: [String] = []
-            
-            // PDF 및 대용량 파일 전송 속도 극대화: 100KB 이상은 650바이트로 프레임 수 40% 대폭 절감
-            let chunkSize = compressedData.count > 100_000 ? 650 : 450
-            let totalChunks = max(1, Int(ceil(Double(compressedData.count) / Double(chunkSize))))
-            
-            for index in 0..<totalChunks {
-                let startOffset = index * chunkSize
-                let endOffset = min(startOffset + chunkSize, compressedData.count)
-                let chunkData = compressedData.subdata(in: startOffset..<endOffset)
-                
-                let packet = TransferPacket(
-                    fileID: fileID,
-                    chunkIndex: index,
-                    totalChunks: totalChunks,
-                    fileName: name,
-                    originalSize: originalSize,
-                    sha256Prefix: sha256,
-                    payloadData: chunkData
-                )
-                generatedPackets.append(packet)
-                generatedStrings.append(packet.serialize())
-            }
-            
-            // 백그라운드 멀티스레드에서 100% 사전 렌더링하여 메인스레드 0ms 무부하 달성
-            var generatedImages: [CGImage] = []
-            for str in generatedStrings {
-                if let img = QRGenerator.makeQRCode(from: str, targetSize: 512) {
-                    generatedImages.append(img)
+        let shrink = shrinksPhotos
+        let secret = passphrase.isEmpty ? nil : passphrase
+        let current = generation
+        prepareTask = Task { [weak self] in
+            let result = await Task.detached(priority: .userInitiated) { () -> Result<Prepared, Error> in
+                Result {
+                    let original = try load()
+                    let sent = (shrink ? PhotoShrinker.shrink(name: name, data: original) : nil) ?? (name, original)
+                    let frames = try TransferFrameSource(fileName: sent.0, data: sent.1, passphrase: secret)
+                    return Prepared(frames: frames, first: QRGenerator.makeFrame(from: frames.frame(at: 0)))
                 }
+            }.value
+            // Another file was chosen, or this one cancelled, in the meantime.
+            guard let self, current == self.generation else { return }
+            self.isProcessingFile = false
+            switch result {
+            case .success(let prepared):
+                self.frameSource = prepared.frames
+                self.selectedFileName = prepared.frames.fileName
+                self.originalFileSize = prepared.frames.originalSize
+                self.currentQRImage = prepared.first
+                self.startPlayback()
+            case .failure(let error):
+                self.source = nil
+                self.selectedFileName = nil
+                self.errorMessage = Self.message(for: error)
             }
-            
-            await self.applyGeneratedPackets(generatedPackets, strings: generatedStrings, images: generatedImages)
         }
     }
-    
-    private func applyGeneratedPackets(_ packets: [TransferPacket], strings: [String], images: [CGImage]) {
-        self.packets = packets
-        self.serializedStrings = strings
-        self.preloadedImages = images
-        self.currentChunkIndex = 0
-        self.loopCount = 0
-        self.isProcessingFile = false
-        
-        self.updateCurrentQRImage()
-        self.startPlayback()
+
+    private static func message(for error: Error) -> String {
+        switch error {
+        case TransferEncodingError.fileTooLarge, TransferEncodingError.tooManyFrames:
+            return "파일이 너무 큽니다. 압축한 크기로 약 42MB까지 보낼 수 있습니다."
+        default:
+            break
+        }
+        return "파일을 준비하지 못했습니다: \(error.localizedDescription)"
+    }
+
+    /// Shortest possible time for the whole file at the current speed, if the camera misses nothing.
+    public var minimumDuration: TimeInterval {
+        Double(frameSource?.minimumFrameCount ?? 0) / max(1, fps)
     }
     
     // MARK: - 텍스트 페이지 자동 넘김 및 수동 이동
@@ -334,22 +369,25 @@ public final class SenderViewModel {
     }
     
     public func startPlayback() {
-        guard !packets.isEmpty else { return }
+        guard frameSource != nil else { return }
         stopPlayback()
         isPlaying = true
         
         playbackTask = Task { [weak self] in
+            let clock = ContinuousClock()
+            var deadline = clock.now
             while !Task.isCancelled {
-                guard let self else { break }
-                let currentInterval = 1.0 / max(1.0, self.fps)
-                
-                try? await Task.sleep(nanoseconds: UInt64(currentInterval * 1_000_000_000))
-                
-                if Task.isCancelled { break }
-                
-                await MainActor.run {
-                    self.nextFrame()
-                }
+                guard let self, let frames = self.frameSource else { return }
+                let position = self.framePosition + 1
+                // 다음 프레임은 메인 스레드 밖에서 렌더링
+                let image = await Task.detached(priority: .userInitiated) {
+                    QRGenerator.makeFrame(from: frames.frame(at: position))
+                }.value
+                deadline = max(clock.now, deadline.advanced(by: .seconds(1 / max(1, self.fps))))
+                try? await clock.sleep(until: deadline)
+                if Task.isCancelled { return }
+                self.framePosition = position
+                self.currentQRImage = image
             }
         }
     }
@@ -361,53 +399,26 @@ public final class SenderViewModel {
     }
     
     public func nextFrame() {
-        guard !packets.isEmpty else { return }
-        let nextIndex = currentChunkIndex + 1
-        if nextIndex >= packets.count {
-            currentChunkIndex = 0
-            loopCount += 1
-        } else {
-            currentChunkIndex = nextIndex
-        }
-        updateCurrentQRImage()
+        show(framePosition + 1)
     }
     
     public func previousFrame() {
-        guard !packets.isEmpty else { return }
-        if currentChunkIndex > 0 {
-            currentChunkIndex -= 1
-        } else {
-            currentChunkIndex = packets.count - 1
-        }
-        updateCurrentQRImage()
+        show(max(0, framePosition - 1))
     }
     
-    private func updateCurrentQRImage() {
-        guard currentChunkIndex >= 0 else {
-            currentQRImage = nil
-            return
-        }
-        if currentChunkIndex < preloadedImages.count {
-            currentQRImage = preloadedImages[currentChunkIndex]
-        } else if currentChunkIndex < serializedStrings.count {
-            let text = serializedStrings[currentChunkIndex]
-            currentQRImage = QRGenerator.shared.generateQRCode(from: text, targetSize: 512)
-        } else {
-            currentQRImage = nil
-        }
+    private func show(_ position: Int) {
+        guard let frameSource else { return }
+        stopPlayback()
+        framePosition = position
+        currentQRImage = QRGenerator.makeFrame(from: frameSource.frame(at: position))
     }
     
     public func loadSampleFile() {
         let sampleText = """
         [QRDrop 전송 성공]
-        맥에서 아이폰으로 전송된 텍스트입니다!
-        수신 엔진이나 별도 앱 설치 없이,
-        아이폰 기본 카메라만으로 100% 수신되었습니다.
-        
+        QR 프레임으로 전송된 텍스트입니다.
         - 전송 시간: \(Date().formatted())
-        - 파일 형식: 순수 텍스트 오프라인 전송
-        
-        노란색 텍스트 박스 또는 우측 하단 [복사] 버튼을 누르면 바로 메모장 등에 붙여넣기 하실 수 있습니다!
+        - 파일 형식: 텍스트
         """
         guard let data = sampleText.data(using: .utf8) else { return }
         prepareFile(name: "테스트_메모.txt", data: data)

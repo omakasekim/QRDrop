@@ -1,5 +1,7 @@
 import Foundation
 import QRDropCore
+import CoreImage
+import Vision
 
 struct CLIError: Error, CustomStringConvertible {
     let description: String
@@ -45,13 +47,14 @@ enum QRDropCLI {
         USAGE:
           qrdrop --version
           qrdrop encode --text <str> | --input <file> [--name <filename>] [--chunk-size <bytes>] [--v1 | --v2 | --fountain] [--droplets <n>] [--passphrase <secret>] [--json]
-          qrdrop decode [--input <frames-file>] [--output <file>] [--passphrase <secret>] [--json]
+          qrdrop decode [--input <frames-file>] [--output <file> | --output-dir <dir>] [--passphrase <secret>] [--json]
           qrdrop encrypt --text <str> --passphrase <secret> [--context <ctx>] [--json]
           qrdrop decrypt --envelope <qre2|qre1> --passphrase <secret> [--context <ctx>] [--json]
           qrdrop payload wifi --ssid <ssid> [--password <pw>] [--auth <WPA|WEP|nopass>] [--hidden] [--json]
           qrdrop payload vcard --name <fn> [--org <org>] [--title <title>] [--phone <tel>] [--email <mail>] [--url <url>] [--json]
           qrdrop payload inspect --raw <qr-string> [--json]
           qrdrop benchmark [--bytes <size>] [--chunk-size <bytes>] [--loss <ratio>] [--json]
+          qrdrop benchmark --optical [--bytes <size>] [--loss <ratio>] [--start <frame>] [--fps <n>] [--json]
         """
         print(text)
     }
@@ -65,7 +68,7 @@ enum QRDropCLI {
         var useFountain = false
         var dropletCount: Int?
         var passphrase: String?
-        var fileID = "f00d01"
+        var fileID = TransferFrameSource.randomFileID()
         var jsonOutput = false
 
         var i = 0
@@ -166,6 +169,7 @@ enum QRDropCLI {
                     print(frame)
                 }
             }
+            warnIfTooLarge(serialized)
         } else {
             let packets = try TransferSessionAssembler.encodePackets(
                 fileName: fileName,
@@ -194,12 +198,24 @@ enum QRDropCLI {
                     print(frame)
                 }
             }
+            warnIfTooLarge(serialized)
+        }
+    }
+
+    private static func note(_ text: String) {
+        FileHandle.standardError.write(Data("note: \(text)\n".utf8))
+    }
+
+    private static func warnIfTooLarge(_ frames: [String]) {
+        if let longest = frames.map(\.utf8.count).max(), longest > QRGenerator.maxMessageBytes {
+            note("the longest frame has \(longest) bytes; a QR code holds \(QRGenerator.maxMessageBytes). Use a smaller --chunk-size to display these.")
         }
     }
 
     private static func runDecode(args: [String]) throws {
         var inputPath: String?
         var outputPath: String?
+        var outputDirectory: String?
         var passphrase: String?
         var jsonOutput = false
 
@@ -214,6 +230,10 @@ enum QRDropCLI {
                 i += 1
                 guard i < args.count else { throw CLIError("Missing value for --output") }
                 outputPath = args[i]
+            case "--output-dir":
+                i += 1
+                guard i < args.count else { throw CLIError("Missing value for --output-dir") }
+                outputDirectory = args[i]
             case "--passphrase":
                 i += 1
                 guard i < args.count else { throw CLIError("Missing value for --passphrase") }
@@ -228,10 +248,10 @@ enum QRDropCLI {
 
         let content: String
         if let inputPath {
-            content = try String(contentsOfFile: inputPath, encoding: .utf8)
+            content = String(decoding: try Data(contentsOf: URL(fileURLWithPath: inputPath)), as: UTF8.self)
         } else {
             let stdinData = FileHandle.standardInput.readDataToEndOfFile()
-            content = String(data: stdinData, encoding: .utf8) ?? ""
+            content = String(decoding: stdinData, as: UTF8.self)
         }
 
         let frames = content
@@ -247,28 +267,49 @@ enum QRDropCLI {
         var completedFile: TransferredFileInfo?
         var acceptedFrames = 0
 
+        var rejectedFrames = 0
+        var mismatches = 0
+
         for frame in frames {
-            let result = try assembler.ingest(frameText: frame, passphrase: passphrase)
-            switch result {
-            case .duplicate:
-                break
-            case .accepted:
-                acceptedFrames += 1
-            case .completed(let fileInfo):
-                acceptedFrames += 1
-                completedFile = fileInfo
+            do {
+                switch try assembler.ingest(frameText: frame, passphrase: passphrase) {
+                case .duplicate:
+                    break
+                case .accepted:
+                    acceptedFrames += 1
+                case .completed(let fileInfo):
+                    acceptedFrames += 1
+                    completedFile = fileInfo
+                }
+            } catch TransferReassemblyError.invalidFrame, TransferReassemblyError.metadataMismatch {
+                // A damaged frame is a lost frame; a later copy can replace it.
+                rejectedFrames += 1
+            } catch TransferReassemblyError.checksumMismatch {
+                mismatches += 1
+            } catch TransferReassemblyError.decryptionRequired {
+                throw CLIError("the transfer is encrypted; --passphrase is required")
+            } catch TransferReassemblyError.decryptionFailed {
+                throw CLIError("decryption failed: wrong passphrase or altered data")
             }
             if completedFile != nil {
                 break
             }
         }
+        if rejectedFrames > 0 { note("skipped \(rejectedFrames) damaged frame(s)") }
+        if mismatches > 0 { note("the checksum did not match \(mismatches) time(s); that data was discarded") }
 
         guard let file = completedFile else {
+            if mismatches > 0 { throw CLIError("checksum mismatch: the frames do not contain the original file") }
             throw CLIError("Incomplete session: \(assembler.receivedCount)/\(assembler.totalChunks) chunks collected")
         }
 
         if let outputPath {
-            try file.data.write(to: URL(fileURLWithPath: outputPath))
+            try file.data.write(to: URL(fileURLWithPath: outputPath), options: .atomic)
+        }
+        var savedPath = outputPath
+        if let outputDirectory {
+            savedPath = try ReceivedFileStore.save(
+                file.data, named: file.name, in: URL(fileURLWithPath: outputDirectory, isDirectory: true)).path
         }
 
         if jsonOutput {
@@ -278,16 +319,21 @@ enum QRDropCLI {
                 "fileName": file.name,
                 "size": file.size,
                 "sha256": DataCompressor.sha256Hex(for: file.data),
-                "acceptedFrames": acceptedFrames
+                "acceptedFrames": acceptedFrames,
+                "rejectedFrames": rejectedFrames
             ]
+            if let savedPath { dict["path"] = savedPath }
             if let textPreview {
                 dict["text"] = textPreview
             }
             try printJSON(dict)
-        } else if outputPath == nil {
+        } else if let savedPath {
+            if outputDirectory != nil { print(savedPath) }
+        } else {
             if let text = String(data: file.data, encoding: .utf8) {
                 print(text)
             } else {
+                note("not text, printed as Base64; use --output or --output-dir for the file itself")
                 print(file.data.base64EncodedString())
             }
         }
@@ -560,6 +606,9 @@ enum QRDropCLI {
         var byteSize = 32_768
         var chunkSize = 450
         var lossRatio = 0.25
+        var optical = false
+        var start = 0
+        var fps = 30.0
         var jsonOutput = false
 
         var i = 0
@@ -583,6 +632,16 @@ enum QRDropCLI {
                     throw CLIError("Invalid --loss (must be in 0.0..<0.8)")
                 }
                 lossRatio = v
+            case "--optical":
+                optical = true
+            case "--start":
+                i += 1
+                guard i < args.count, let v = Int(args[i]), v >= 0 else { throw CLIError("Invalid --start") }
+                start = v
+            case "--fps":
+                i += 1
+                guard i < args.count, let v = Double(args[i]), v >= 1, v <= 120 else { throw CLIError("Invalid --fps") }
+                fps = v
             case "--json":
                 jsonOutput = true
             default:
@@ -596,10 +655,15 @@ enum QRDropCLI {
         corpus.reserveCapacity(byteSize)
         var rng = SplitMix64(seed: 0x2026_1120_0002_0000)
         while corpus.count < byteSize {
-            let line = "QRDrop-v0.2.0-block-\(corpus.count)-token-\(String(format: "%016llx", rng.next()))\n"
+            let line = "QRDrop-block-\(corpus.count)-token-\(String(format: "%016llx", rng.next()))\n"
             corpus.append(Data(line.utf8))
         }
         corpus = corpus.prefix(byteSize)
+
+        if optical {
+            try runOpticalBenchmark(bytes: byteSize, loss: lossRatio, start: start, fps: fps, jsonOutput: jsonOutput)
+            return
+        }
 
         let startTime = Date()
         let encoder = try FountainEncoder(
@@ -655,6 +719,70 @@ enum QRDropCLI {
         } else {
             print("QRDrop Benchmark (\(QRDropVersion.current)): input=\(corpus.count)B stream=\(encoder.streamLength)B K=\(encoder.sourceBlocks) loss=\(Int(lossRatio * 100))% dropletsUsed=\(dropletsUsed) recovered=\(recovered) time=\(String(format: "%.2f", elapsedMs))ms")
         }
+    }
+
+    /// Sends incompressible data through what the app does, without a screen or camera: draw every frame as a QR
+    /// image, resample and blur it, read it back with Vision, lose some, and reassemble.
+    private static func runOpticalBenchmark(bytes: Int, loss: Double, start: Int, fps: Double, jsonOutput: Bool) throws {
+        var rng = SplitMix64(seed: 0x2026_1224)
+        var payload = Data(capacity: bytes)
+        while payload.count < bytes { withUnsafeBytes(of: rng.next()) { payload.append(contentsOf: $0) } }
+        payload = Data(payload.prefix(bytes))
+
+        let source = try TransferFrameSource(fileName: "benchmark.dat", data: payload, fileID: "optical1")
+        let context = CIContext()
+        var assembler = TransferSessionAssembler()
+        var shown = 0, lost = 0, unreadable = 0
+        var renderTime = 0.0, readTime = 0.0, assembleTime = 0.0
+        var received: Data?
+        let limit = source.minimumFrameCount * 40 + 400
+        while received == nil, shown < limit {
+            let text = source.frame(at: start + shown)
+            shown += 1
+            if Double(rng.next() % 10_000) < loss * 10_000 { lost += 1; continue }
+            try autoreleasepool {
+                var clock = Date()
+                guard let image = QRGenerator.makeFrame(from: text) else { throw CLIError("frame does not fit a QR code") }
+                renderTime += Date().timeIntervalSince(clock)
+
+                // About 720 camera pixels across the code, slightly out of focus, on a white screen.
+                let scale = 720 / CGFloat(image.width)
+                let code = CIImage(cgImage: image).transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                let area = code.extent.insetBy(dx: -40, dy: -40)
+                let seen = code.composited(over: CIImage(color: .white).cropped(to: area))
+                    .applyingGaussianBlur(sigma: 1).cropped(to: area)
+                guard let photo = context.createCGImage(seen, from: area) else { throw CLIError("could not render") }
+
+                clock = Date()
+                let request = VNDetectBarcodesRequest()
+                request.symbologies = [.qr]
+                try VNImageRequestHandler(cgImage: photo).perform([request])
+                readTime += Date().timeIntervalSince(clock)
+                guard let read = request.results?.first?.payloadStringValue else { unreadable += 1; return }
+
+                clock = Date()
+                if case .completed(let file)? = try? assembler.ingest(frameText: read) { received = file.data }
+                assembleTime += Date().timeIntervalSince(clock)
+            }
+        }
+        let intact = received == payload
+        let read = Double(max(1, shown - lost))
+        let seconds = Double(shown) / fps
+        let speed = intact ? Double(bytes) / 1024 / seconds : 0
+        func round1(_ value: Double) -> Double { (value * 10).rounded() / 10 }
+        if jsonOutput {
+            try printJSON([
+                "version": QRDropVersion.current, "bytes": bytes, "format": source.isFountainCoded ? "QRFF" : "QRF2",
+                "startFrame": start, "minimumFrames": source.minimumFrameCount, "framesShown": shown, "framesLost": lost,
+                "framesUnreadable": unreadable, "intact": intact, "fps": fps,
+                "seconds": round1(seconds), "KiBPerSecond": round1(speed),
+                "renderMsPerFrame": round1(renderTime / read * 1000), "readMsPerFrame": round1(readTime / read * 1000),
+                "assembleMsPerFrame": round1(assembleTime / read * 1000)
+            ])
+        } else {
+            print("optical \(source.isFountainCoded ? "QRFF" : "QRF2") bytes=\(bytes) start=\(start) minimum=\(source.minimumFrameCount) shown=\(shown) lost=\(lost) unreadable=\(unreadable) intact=\(intact) at \(Int(fps)) fps: \(round1(seconds)) s, \(round1(speed)) KiB/s (per frame: render \(round1(renderTime / read * 1000)) ms, read \(round1(readTime / read * 1000)) ms, assemble \(round1(assembleTime / read * 1000)) ms)")
+        }
+        if !intact { throw CLIError("the received data is not the sent data") }
     }
 
     private static func printJSON(_ object: [String: Any]) throws {
